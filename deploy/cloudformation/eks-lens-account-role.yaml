@@ -27,6 +27,11 @@ Parameters:
     Default: AmazonEKSClusterAdminPolicy
     AllowedValues: [AmazonEKSClusterAdminPolicy, AmazonEKSAdminPolicy, AmazonEKSEditPolicy, AmazonEKSViewPolicy]
     Description: What the dashboard may do inside the clusters. View = read-only (no secret values, no shell, no changes).
+  AllowSsmTunnel:
+    Type: String
+    Default: "yes"
+    AllowedValues: ["yes", "no"]
+    Description: Let EKS Lens reach PRIVATE clusters through an SSM tunnel instance (only instances tagged eks-lens-tunnel=true). Create that instance with the "EKS Lens SSM tunnel" template.
   AllowSecretsManager:
     Type: String
     Default: "read"
@@ -37,6 +42,7 @@ Conditions:
   HasClusters: !Not [!Equals [!Join ["", !Ref ClusterNames], ""]]
   SmRead: !Not [!Equals [!Ref AllowSecretsManager, "none"]]
   SmWrite: !Equals [!Ref AllowSecretsManager, "read-write"]
+  SsmTunnel: !Equals [!Ref AllowSsmTunnel, "yes"]
 
 Resources:
   EksLensRole:
@@ -72,6 +78,36 @@ Resources:
                   Effect: Allow
                   Action: [secretsmanager:ListSecrets, secretsmanager:DescribeSecret, secretsmanager:GetSecretValue]
                   Resource: "*"
+                - !Ref AWS::NoValue
+              - !If
+                - SsmTunnel
+                - Sid: FindTunnelInstance
+                  Effect: Allow
+                  Action: [ec2:DescribeInstances]
+                  Resource: "*"
+                - !Ref AWS::NoValue
+              - !If
+                - SsmTunnel
+                - Sid: TunnelToPrivateClusters
+                  Effect: Allow
+                  Action: [ssm:StartSession]
+                  Resource: !Sub "arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:instance/*"
+                  Condition:
+                    StringEquals: { "ssm:resourceTag/eks-lens-tunnel": "true" }
+                - !Ref AWS::NoValue
+              - !If
+                - SsmTunnel
+                - Sid: PortForwardDocumentOnly
+                  Effect: Allow
+                  Action: [ssm:StartSession]
+                  Resource: !Sub "arn:${AWS::Partition}:ssm:*::document/AWS-StartPortForwardingSessionToRemoteHost"
+                - !Ref AWS::NoValue
+              - !If
+                - SsmTunnel
+                - Sid: EndOwnSessions
+                  Effect: Allow
+                  Action: [ssm:TerminateSession]
+                  Resource: !Sub "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:session/eks-lens-*"
                 - !Ref AWS::NoValue
               - !If
                 - SmWrite

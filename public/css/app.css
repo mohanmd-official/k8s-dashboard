@@ -352,3 +352,10 @@ details summary { cursor: pointer; color: var(--accent); }
 /* v0.3.2 server identity */
 pre.code { background: var(--bg-2, rgba(127,127,127,.08)); border: 1px solid var(--line, rgba(127,127,127,.2)); border-radius: 8px; padding: 10px 12px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-x: auto; margin: 8px 0 0; white-space: pre; }
 .note.warn .btn { margin-left: 8px; vertical-align: middle; }
+
+/* v0.5 private clusters: per-cluster network route */
+.net-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.net-row > div { flex: 1 1 320px; min-width: 0; overflow-wrap: anywhere; }
+.net-pick { display: inline-flex; gap: 6px; align-items: center; font: 12px var(--font-ui, inherit); }
+.net-pick span { color: var(--muted, #888); }
+.net-pick select { font: inherit; padding: 3px 6px; border-radius: 6px; }

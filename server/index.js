@@ -13,8 +13,9 @@ import {
   setFileAccounts, listAccounts, getAccountById, publicAccount, validateInput, saveAccount, deleteAccount, draftAccount,
   isHosted, allowedAuthTypes,
 } from './accounts.js';
-import { discoverClusters, whoAmI, forgetAccount, resolveRegions, hubIdentity, setHubKeys, identityOfKeys } from './aws.js';
+import { discoverClusters, whoAmI, forgetAccount, resolveRegions, hubIdentity, setHubConfig, tryHubConfig } from './aws.js';
 import { collectInventory, kubeConfigFor, clearKubeClients } from './kube.js';
+import { routeFor, closeTunnels, tunnelStatus } from './tunnel.js';
 import { KINDS, listResources, readResource, applyManifests, deleteResource, workloadAction, usageIndex } from './resources.js';
 import * as SM from './secretsmanager.js';
 import { analyze } from '../public/js/shared/model.js';
@@ -28,7 +29,7 @@ const cfg = loadConfig();
 await initDb();
 try {
   const saved = await getSetting('hub_keys');
-  if (saved) { setHubKeys(JSON.parse(decrypt(saved))); console.log('[aws] using the server identity saved in the app'); }
+  if (saved) { const h = JSON.parse(decrypt(saved)); setHubConfig(h); console.log(`[aws] server identity saved in the app${h.roleArn ? `: hub role ${h.roleArn}` : ''}`); }
 } catch (e) { console.warn('[aws] saved server identity could not be read:', e.message); }
 setFileAccounts(cfg.accounts);
 const PORT = Number(process.env.PORT || 8080);
@@ -129,7 +130,7 @@ async function clusters(user, force = false) {
     const a = accounts[i];
     if (r.error) list.push({ id: `${a.id}/-/error`, account: a.name, accountKey: a.id, accountId: a.accountId, region: '-', name: '(sign-in failed)', status: 'ERROR', error: r.error });
     else if (!r.list.length) list.push({ id: `${a.id}/-/none`, account: a.name, accountKey: a.id, accountId: a.accountId, region: a.regions.join(','), name: '(no EKS clusters found)', status: 'EMPTY' });
-    else list.push(...r.list);
+    else list.push(...r.list.map((c) => ({ ...c, route: routeFor(c, a) })));
   });
   return list;
 }
@@ -166,7 +167,7 @@ async function verifyAccess(cluster, account) {
     const code = e.code || e.statusCode;
     throw err(403, code === 401 || code === 403
       ? `This account's identity cannot read cluster ${cluster.name}. Add an EKS access entry for its role (see the Connect guide).`
-      : `Cannot reach the Kubernetes API of ${cluster.name}: ${e.message}`);
+      : e.tunnel ? e.message : `Cannot reach the Kubernetes API of ${cluster.name}: ${e.message}${cluster.publicAccess === false && routeFor(cluster, account) === 'public' ? ' (it has no public endpoint: set it to Private (SSM tunnel) on the account)' : ''}`);
   }
   accessOk.set(k, Date.now());
 }
@@ -250,30 +251,40 @@ app.post('/api/me/external-id', wrap(async (req, res) => {
 // ---------------------------------------------------------------- admin: server identity
 // The one AWS identity EKS Lens uses to assume every connected role. Set once by an admin.
 const resetAwsCaches = () => { accountClusters.clear(); accessOk.clear(); snapCache.clear(); clearKubeClients?.(); };
+const savedHub = async () => { const v = await getSetting('hub_keys'); return v ? JSON.parse(decrypt(v)) : null; };
 app.get('/api/admin/hub', wrap(async (req, res) => {
   needAdmin(req);
-  const saved = await getSetting('hub_keys');
-  const k = saved ? JSON.parse(decrypt(saved)) : null;
-  res.json({ source: k ? 'keys' : 'default', accessKeyId: k ? `${k.accessKeyId.slice(0, 4)}…${k.accessKeyId.slice(-4)}` : null, hub: await hubIdentity() });
+  const k = await savedHub();
+  res.json({
+    source: k?.accessKeyId ? 'keys' : 'default', roleArn: k?.roleArn || process.env.HUB_ROLE_ARN || '', roleFrom: k?.roleArn ? 'app' : process.env.HUB_ROLE_ARN ? 'env' : null,
+    accessKeyId: k?.accessKeyId ? `${k.accessKeyId.slice(0, 4)}…${k.accessKeyId.slice(-4)}` : null, hub: await hubIdentity(),
+  });
 }));
 app.put('/api/admin/hub', wrap(async (req, res) => {
   needAdmin(req);
-  const accessKeyId = String(req.body?.accessKeyId || '').trim();
-  const secretAccessKey = String(req.body?.secretAccessKey || '').trim();
-  if (!/^AKIA[A-Z0-9]{12,}$/.test(accessKeyId)) throw err(400, 'Use a long-term IAM user access key (starts with AKIA).');
-  if (!secretAccessKey) throw err(400, 'Secret access key is required.');
-  let who;
-  try { who = await identityOfKeys({ accessKeyId, secretAccessKey }); } catch (e) { throw err(400, `AWS rejected these keys: ${e.message}`); }
-  if (/:root$/.test(who.Arn)) throw err(400, 'These are root account keys. Create an IAM user (e.g. eks-lens-hub) instead.');
-  await setSetting('hub_keys', encrypt(JSON.stringify({ accessKeyId, secretAccessKey })));
-  setHubKeys({ accessKeyId, secretAccessKey }); resetAwsCaches();
-  audit({ event: 'admin.hub_set', user: req.user, arn: who.Arn });
-  res.json({ ok: true, hub: await hubIdentity() });
+  const prev = (await savedHub()) || {};
+  const roleArn = String(req.body?.roleArn || '').trim();
+  let accessKeyId = String(req.body?.accessKeyId || '').trim();
+  let secretAccessKey = String(req.body?.secretAccessKey || '').trim();
+  if (!accessKeyId && !secretAccessKey && !req.body?.clearKeys) ({ accessKeyId = '', secretAccessKey = '' } = prev); // keep saved keys
+  if (roleArn && !/^arn:aws[\w-]*:iam::\d{12}:role\/.+/.test(roleArn)) throw err(400, 'Hub role ARN looks wrong (arn:aws:iam::123456789012:role/eks-lens-hub).');
+  if (accessKeyId && !/^AKIA[A-Z0-9]{12,}$/.test(accessKeyId)) throw err(400, 'Use a long-term IAM user access key (starts with AKIA).');
+  if (accessKeyId && !secretAccessKey) throw err(400, 'Secret access key is required.');
+  let r;
+  try { r = await tryHubConfig({ accessKeyId, secretAccessKey, roleArn }); } catch (e) {
+    throw err(400, roleArn ? `Could not assume ${roleArn}: ${e.message}. Check that the role's trust policy allows the IAM user.` : `AWS rejected these credentials: ${e.message}`);
+  }
+  if (/:root$/.test(r.launcher)) throw err(400, 'These are root account keys. Create an IAM user (e.g. eks-lens-local) instead.');
+  const cfgHub = { accessKeyId: accessKeyId || undefined, secretAccessKey: secretAccessKey || undefined, roleArn: roleArn || undefined };
+  await setSetting('hub_keys', encrypt(JSON.stringify(cfgHub)));
+  setHubConfig(cfgHub); resetAwsCaches();
+  audit({ event: 'admin.hub_set', user: req.user, launcher: r.launcher, hub: r.hub });
+  res.json({ ok: true, launcher: r.launcher, hub: await hubIdentity() });
 }));
 app.delete('/api/admin/hub', wrap(async (req, res) => {
   needAdmin(req);
   await setSetting('hub_keys', null);
-  setHubKeys(null); resetAwsCaches();
+  setHubConfig(null); resetAwsCaches();
   audit({ event: 'admin.hub_cleared', user: req.user });
   res.json({ ok: true, hub: await hubIdentity() });
 }));
@@ -313,11 +324,17 @@ app.post('/api/accounts/test', wrap(async (req, res) => {
     const found = await discoverClusters({ ...a, id: `test-${Date.now()}` });
     clustersFound = await Promise.all(found.map(async (c) => {
       let k8sAccess = 'unknown';
+      const route = routeFor(c, a);
       if (c.endpoint) {
         try { await (await kubeConfigFor(c, a)).makeApiClient(k8s.CoreV1Api).listNamespace({ limit: 1 }); k8sAccess = 'ok'; }
-        catch (e) { k8sAccess = (e.code === 401 || e.code === 403) ? 'no access entry' : `unreachable (${e.message.slice(0, 80)})`; }
+        catch (e) {
+          if (e.code === 401 || e.code === 403) k8sAccess = 'no access entry';
+          else if (e.tunnel) k8sAccess = e.message;
+          else if (route === 'public' && !c.publicAccess) k8sAccess = 'unreachable: this cluster has no public endpoint. Set it to Private (SSM tunnel).';
+          else k8sAccess = `unreachable (${e.message.slice(0, 80)})${c.privateAccess && route === 'public' ? '. If your network can\'t reach it, set it to Private (SSM tunnel).' : ''}`;
+        }
       }
-      return { name: c.name, region: c.region, version: c.version, status: c.status, k8sAccess };
+      return { name: c.name, region: c.region, version: c.version, status: c.status, k8sAccess, route, network: a.network?.[c.name] || 'auto', publicAccess: c.publicAccess, vpcId: c.vpcId };
     }));
   } catch (e) { clusterError = e.message; }
   let regions = null;
@@ -346,7 +363,7 @@ app.put('/api/accounts/:id', wrap(async (req, res) => {
   if (all.some((a) => a.name === req.body.name.trim() && a.id !== cur.id)) throw err(409, `You already have an account named "${req.body.name}".`);
   if (!req.body.accountId) req.body.accountId = cur.accountId;
   await saveAccount(req.user, req.body, cur.id);
-  forgetAccount(cur); invalidateAccount(cur.id);
+  forgetAccount(cur); invalidateAccount(cur.id); closeTunnels(`${cur.id}|`);
   audit({ event: 'account.update', user: req.user, name: req.body.name });
   res.json({ ok: true });
 }));
@@ -356,7 +373,7 @@ app.delete('/api/accounts/:id', wrap(async (req, res) => {
   if (!cur) throw err(404, 'Account not found.');
   if (cur.source !== 'db') throw err(400, 'This account comes from config/accounts.yaml. Remove it from that file.');
   await deleteAccount(req.user, cur.id);
-  forgetAccount(cur); invalidateAccount(cur.id);
+  forgetAccount(cur); invalidateAccount(cur.id); closeTunnels(`${cur.id}|`);
   audit({ event: 'account.delete', user: req.user, name: cur.name });
   res.json({ ok: true });
 }));

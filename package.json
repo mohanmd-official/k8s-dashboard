@@ -1,11 +1,12 @@
 {
   "name": "eks-lens",
-  "version": "0.3.0",
+  "version": "0.5.0",
   "description": "Multi-account EKS dashboard: inventory, cost split, metrics, live logs, pod shell",
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",
-    "demo": "DEMO_MODE=true node server/index.js"
+    "demo": "DEMO_MODE=true node server/index.js",
+    "start:hosted": "DEPLOYMENT_MODE=hosted node server/index.js"
   },
   "keywords": [],
   "author": "",
@@ -17,6 +18,7 @@
     "@aws-sdk/client-iam": "^3.1175.0",
     "@aws-sdk/client-pricing": "^3.1161.0",
     "@aws-sdk/client-secrets-manager": "^3.1161.0",
+    "@aws-sdk/client-ssm": "^3.1184.0",
     "@aws-sdk/client-sts": "^3.1159.0",
     "@aws-sdk/credential-providers": "^3.1159.0",
     "@kubernetes/client-node": "^2.0.1",

@@ -8,26 +8,70 @@ import { SignatureV4 } from '@smithy/signature-v4';
 import { HttpRequest } from '@smithy/protocol-http';
 import { Sha256 } from '@aws-crypto/sha256-js';
 
-// EKS Lens's own identity ("hub"): the one that assumes every user's role.
-//   1. Keys an admin saved in the app (Server identity) - an IAM user like eks-lens-hub
-//   2. Otherwise the AWS default chain (Pod Identity / instance role when hosted)
+// EKS Lens's own identity ("hub"). Customers' roles trust ONE ARN: the hub role (eks-lens-hub).
+//
+//   Hosted (EKS Pod Identity): the pod already IS eks-lens-hub. Nothing to configure.
+//   Local testing: a small IAM user (keys saved in the app, Server identity) assumes eks-lens-hub first,
+//                  then eks-lens-hub assumes the customer's role. Same trust policy as hosted, so
+//                  customers never have to change anything when EKS Lens moves to the cloud.
+//
+// Hub role ARN: saved in the app, else HUB_ROLE_ARN. Without one, whatever identity the server
+// runs as is used directly (and shown to users as the ARN to trust).
 const chainCreds = fromNodeProviderChain();
-let hubKeys = null;
-let hubCache = null; // { accessKeyId, secretAccessKey }
-const baseCreds = async () => (hubKeys ? { ...hubKeys } : chainCreds());
-export function setHubKeys(k) {
+let hubKeys = null; // { accessKeyId, secretAccessKey } of the local launcher user
+let hubRoleSaved = null;
+let hubCache = null; // { at, v } result of hubIdentity()
+let hubRoleCreds = null; // { creds, exp } after assuming the hub role
+let baseIsHub = null; // the base identity already is the hub role (Pod Identity)
+const credCache = new Map(); // account id -> { creds, exp }
+
+const hubRoleArn = () => hubRoleSaved || process.env.HUB_ROLE_ARN || null;
+const launcherCreds = async () => (hubKeys ? { ...hubKeys } : chainCreds());
+const stsRegion = () => process.env.AWS_REGION || 'us-east-1';
+const roleNameOf = (arn) => String(arn).split('/').pop();
+
+async function hubCreds() {
+  const role = hubRoleArn();
+  const base = await launcherCreds();
+  if (!role) return base;
+  if (baseIsHub === null) {
+    const me = await new STSClient({ credentials: base, region: stsRegion() }).send(new GetCallerIdentityCommand({}));
+    baseIsHub = me.Arn.includes(`:assumed-role/${roleNameOf(role)}/`) && me.Account === role.split(':')[4];
+  }
+  if (baseIsHub) return base;
+  if (hubRoleCreds && hubRoleCreds.exp - Date.now() > 5 * 60_000) return hubRoleCreds.creds;
+  const out = await new STSClient({ credentials: base, region: stsRegion() })
+    .send(new AssumeRoleCommand({ RoleArn: role, RoleSessionName: 'eks-lens-hub', DurationSeconds: 3600 }));
+  const c = out.Credentials;
+  hubRoleCreds = { creds: { accessKeyId: c.AccessKeyId, secretAccessKey: c.SecretAccessKey, sessionToken: c.SessionToken }, exp: c.Expiration.getTime() };
+  return hubRoleCreds.creds;
+}
+const baseCreds = () => hubCreds();
+
+export function setHubConfig(k) {
   hubKeys = k?.accessKeyId && k?.secretAccessKey ? { accessKeyId: k.accessKeyId, secretAccessKey: k.secretAccessKey } : null;
-  hubCache = null;
+  hubRoleSaved = k?.roleArn || null;
+  hubCache = null; hubRoleCreds = null; baseIsHub = null;
   credCache.clear();
 }
+export const setHubKeys = setHubConfig; // older name
 export const hubSource = () => (hubKeys ? 'keys' : 'default');
 /** Check a pair of keys before saving them as the server identity. */
 export async function identityOfKeys(k) {
-  const sts = new STSClient({ credentials: { accessKeyId: k.accessKeyId, secretAccessKey: k.secretAccessKey }, region: process.env.AWS_REGION || 'us-east-1' });
+  const sts = new STSClient({ credentials: { accessKeyId: k.accessKeyId, secretAccessKey: k.secretAccessKey }, region: stsRegion() });
   return sts.send(new GetCallerIdentityCommand({}));
 }
+/** Try a hub configuration without saving it: launcher -> (assume hub role). Returns the hub's identity. */
+export async function tryHubConfig({ accessKeyId, secretAccessKey, roleArn }) {
+  const base = accessKeyId ? { accessKeyId, secretAccessKey } : await chainCreds();
+  const me = await new STSClient({ credentials: base, region: stsRegion() }).send(new GetCallerIdentityCommand({}));
+  if (!roleArn) return { launcher: me.Arn, hub: me.Arn };
+  if (me.Arn.includes(`:assumed-role/${roleNameOf(roleArn)}/`)) return { launcher: me.Arn, hub: roleArn };
+  const out = await new STSClient({ credentials: base, region: stsRegion() })
+    .send(new AssumeRoleCommand({ RoleArn: roleArn, RoleSessionName: 'eks-lens-hub-check', DurationSeconds: 900 }));
+  return { launcher: me.Arn, hub: out.AssumedRoleUser.Arn };
+}
 const profileCreds = new Map(); // profile -> provider
-const credCache = new Map(); // account id -> { creds, exp }
 
 /** Sign-in identity: static access keys, a local AWS profile, or the default chain. */
 function sourceCreds(account) {
@@ -61,26 +105,27 @@ export function forgetAccount(account) {
 const firstRegion = (a) => (a.regions || []).find((r) => r !== 'all') || 'us-east-1';
 
 /**
- * The identity EKS Lens itself runs as (Pod Identity / instance role when hosted, your
- * default credentials on a laptop). Users' roles must trust this ARN. Set HUB_ROLE_ARN to
- * override what is detected.
+ * The ARN customers' roles must trust: the hub role when one is set (checked by actually
+ * assuming it), otherwise whatever identity the server runs as.
  */
 export async function hubIdentity() {
-  if (process.env.HUB_ROLE_ARN) return { arn: process.env.HUB_ROLE_ARN, account: process.env.HUB_ROLE_ARN.split(':')[4], configured: true };
   if (hubCache && Date.now() - hubCache.at < 3600_000) return hubCache.v;
+  const role = hubRoleArn();
   try {
-    const sts = new STSClient({ credentials: baseCreds, region: process.env.AWS_REGION || 'us-east-1' });
-    const r = await sts.send(new GetCallerIdentityCommand({}));
-    // arn:aws:sts::123:assumed-role/RoleName/session  ->  arn:aws:iam::123:role/RoleName
-    const m = r.Arn.match(/^arn:(aws[\w-]*):sts::(\d{12}):assumed-role\/([^/]+)\//);
-    let arn = m ? `arn:${m[1]}:iam::${m[2]}:role/${m[3]}` : r.Arn;
-    // Roles with a path (e.g. SSO roles under aws-reserved/...) need the full ARN in trust policies.
-    if (m) {
-      try { arn = (await new IAMClient({ credentials: baseCreds, region: 'us-east-1' }).send(new GetRoleCommand({ RoleName: m[3] }))).Role.Arn; } catch { /* no iam:GetRole - keep the short form */ }
+    const r = await new STSClient({ credentials: baseCreds, region: stsRegion() }).send(new GetCallerIdentityCommand({}));
+    let arn = role;
+    if (!arn) {
+      // arn:aws:sts::123:assumed-role/RoleName/session  ->  arn:aws:iam::123:role/RoleName
+      const m = r.Arn.match(/^arn:(aws[\w-]*):sts::(\d{12}):assumed-role\/([^/]+)\//);
+      arn = m ? `arn:${m[1]}:iam::${m[2]}:role/${m[3]}` : r.Arn;
+      // Roles with a path (e.g. SSO roles under aws-reserved/...) need the full ARN in trust policies.
+      if (m) {
+        try { arn = (await new IAMClient({ credentials: baseCreds, region: 'us-east-1' }).send(new GetRoleCommand({ RoleName: m[3] }))).Role.Arn; } catch { /* keep the short form */ }
+      }
     }
-    hubCache = { at: Date.now(), v: { arn, account: r.Account, detected: true, source: hubSource() } };
+    hubCache = { at: Date.now(), v: { arn, account: r.Account, role: !!role, source: hubSource() } };
   } catch (e) {
-    hubCache = { at: Date.now() - 3300_000, v: { arn: null, error: e.message, source: hubSource() } };
+    hubCache = { at: Date.now() - 3300_000, v: { arn: null, roleArn: role, error: e.message, source: hubSource() } };
   }
   return hubCache.v;
 }
@@ -136,6 +181,9 @@ export async function discoverClusters(account) {
           region, name, version: cluster.version, status: cluster.status, endpoint: cluster.endpoint,
           caData: cluster.certificateAuthority?.data, platformVersion: cluster.platformVersion,
           supportType: cluster.upgradePolicy?.supportType,
+          vpcId: cluster.resourcesVpcConfig?.vpcId, publicAccess: cluster.resourcesVpcConfig?.endpointPublicAccess !== false,
+          privateAccess: !!cluster.resourcesVpcConfig?.endpointPrivateAccess, publicCidrs: cluster.resourcesVpcConfig?.publicAccessCidrs,
+          network: account.network?.[name] || 'auto',
         });
       } catch (e) {
         if (account.clusters) found.push({ id: `${account.id}/${region}/${name}`, account: account.name, accountKey: account.id, accountId: account.accountId, region, name, status: 'UNREACHABLE', error: e.message });

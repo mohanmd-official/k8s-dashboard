@@ -11,11 +11,17 @@
 import crypto from 'node:crypto';
 import { db } from './db.js';
 import { encrypt, decrypt } from './crypto.js';
+import { NETWORK_MODES } from './tunnel.js';
 
 export const isHosted = () => (process.env.DEPLOYMENT_MODE || 'local') === 'hosted';
 // The Connect form offers IAM role and access keys. AWS CLI profiles / server default credentials
 // are only for laptop testing and must be switched on with ALLOW_LOCAL_CREDENTIALS=true.
-export const allowedAuthTypes = () => (process.env.ALLOW_LOCAL_CREDENTIALS === 'true' ? ['role', 'keys', 'profile', 'default'] : ['role', 'keys']);
+// Hosted (the cloud product): IAM role only. Access keys can be re-enabled with ALLOW_ACCESS_KEYS=true.
+// Local (laptop): IAM role or access keys; AWS CLI profiles only with ALLOW_LOCAL_CREDENTIALS=true.
+export const allowedAuthTypes = () => {
+  if (isHosted()) return process.env.ALLOW_ACCESS_KEYS === 'true' ? ['role', 'keys'] : ['role'];
+  return process.env.ALLOW_LOCAL_CREDENTIALS === 'true' ? ['role', 'keys', 'profile', 'default'] : ['role', 'keys'];
+};
 
 // accounts.yaml (optional, read-only in the UI) - visible to admins only
 let fileAccounts = [];
@@ -32,7 +38,7 @@ const fromRow = (r) => ({
   secretAccessKey: r.secret_enc ? decrypt(r.secret_enc) : undefined,
   sessionToken: r.session_token_enc ? decrypt(r.session_token_enc) : undefined,
   roleArn: r.role_arn || '', externalId: r.external_id || undefined,
-  regions: JSON.parse(r.regions || '[]'), clusters: r.clusters ? JSON.parse(r.clusters) : null,
+  regions: JSON.parse(r.regions || '[]'), clusters: r.clusters ? JSON.parse(r.clusters) : null, network: r.network ? JSON.parse(r.network) : {},
   enabled: !!Number(r.enabled), createdAt: r.created_at, updatedAt: r.updated_at,
 });
 
@@ -59,7 +65,7 @@ export function publicAccount(a) {
     id: a.id, source: a.source, name: a.name, accountId: a.accountId, authType: a.authType,
     profile: a.profile, accessKeyId: a.accessKeyId ? `${a.accessKeyId.slice(0, 4)}…${a.accessKeyId.slice(-4)}` : undefined,
     hasSecret: !!a.secretAccessKey, hasSessionToken: !!a.sessionToken,
-    roleArn: a.roleArn, externalId: a.externalId, regions: a.regions, clusters: a.clusters, enabled: a.enabled,
+    roleArn: a.roleArn, externalId: a.externalId, regions: a.regions, clusters: a.clusters, network: a.network || {}, enabled: a.enabled,
     createdAt: a.createdAt, updatedAt: a.updatedAt,
   };
 }
@@ -73,6 +79,8 @@ export function validateInput(b) {
   if (b.accountId && !/^\d{12}$/.test(b.accountId)) errs.push('AWS account ID must be 12 digits.');
   if (b.roleArn && !/^arn:aws[\w-]*:iam::\d{12}:role\/.+/.test(b.roleArn)) errs.push('Role ARN looks wrong (arn:aws:iam::123456789012:role/Name).');
   if (!Array.isArray(b.regions) || !b.regions.length) errs.push('Pick at least one region, or "all".');
+  if (b.network != null && (typeof b.network !== 'object' || Array.isArray(b.network)
+    || Object.entries(b.network).some(([k, v]) => !/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(k) || !NETWORK_MODES.includes(v)))) errs.push('Network: each cluster must be auto, public or ssm.');
   return errs;
 }
 
@@ -88,6 +96,8 @@ function effectiveExternalId(b, owner) {
   return v || null;
 }
 
+const cleanNetwork = (n) => Object.fromEntries(Object.entries(n || {}).filter(([, v]) => v && v !== 'auto'));
+
 export async function saveAccount(owner, b, existingId) {
   const now = new Date().toISOString();
   const prev = existingId ? (await db.all('SELECT * FROM aws_accounts WHERE id = $1 AND owner_id = $2', [existingId, owner.id]))[0] : null;
@@ -100,12 +110,13 @@ export async function saveAccount(owner, b, existingId) {
   const id = existingId || crypto.randomUUID();
   const vals = [id, owner.id, b.name.trim(), b.accountId || (b.roleArn ? b.roleArn.split(':')[4] : null), b.authType, b.authType === 'profile' ? b.profile : null,
     accessKeyId, secretEnc, tokenEnc, b.roleArn || null, effectiveExternalId(b, owner),
-    JSON.stringify(b.regions), b.clusters?.length ? JSON.stringify(b.clusters) : null, b.enabled === false ? 0 : 1, prev?.created_at || now, now];
-  await db.run(`INSERT INTO aws_accounts (id, owner_id, name, account_id, auth_type, profile, access_key_id, secret_enc, session_token_enc, role_arn, external_id, regions, clusters, enabled, created_at, updated_at)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+    JSON.stringify(b.regions), b.clusters?.length ? JSON.stringify(b.clusters) : null, b.enabled === false ? 0 : 1, prev?.created_at || now, now,
+    JSON.stringify(cleanNetwork(b.network ?? (prev?.network ? JSON.parse(prev.network) : {})))];
+  await db.run(`INSERT INTO aws_accounts (id, owner_id, name, account_id, auth_type, profile, access_key_id, secret_enc, session_token_enc, role_arn, external_id, regions, clusters, enabled, created_at, updated_at, network)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
     ON CONFLICT (id) DO UPDATE SET name=excluded.name, account_id=excluded.account_id, auth_type=excluded.auth_type, profile=excluded.profile,
       access_key_id=excluded.access_key_id, secret_enc=excluded.secret_enc, session_token_enc=excluded.session_token_enc, role_arn=excluded.role_arn,
-      external_id=excluded.external_id, regions=excluded.regions, clusters=excluded.clusters, enabled=excluded.enabled, updated_at=excluded.updated_at`, vals);
+      external_id=excluded.external_id, regions=excluded.regions, clusters=excluded.clusters, enabled=excluded.enabled, updated_at=excluded.updated_at, network=excluded.network`, vals);
   return id;
 }
 
@@ -123,5 +134,6 @@ export async function draftAccount(owner, b, existingId) {
     sessionToken: b.sessionToken || (b.clearSessionToken ? undefined : prev?.sessionToken),
     roleArn: b.roleArn || '', externalId: effectiveExternalId(b, owner) || undefined,
     regions: b.regions?.length ? b.regions : ['us-east-1'], clusters: b.clusters?.length ? b.clusters : null,
+    network: b.network || prev?.network || {},
   };
 }

@@ -88,6 +88,7 @@ const SCHEMA = [
 // Columns added after a table first shipped. "duplicate column" errors are ignored.
 const ADD_COLUMNS = [
   'ALTER TABLE audit_log ADD COLUMN user_id TEXT',
+  'ALTER TABLE aws_accounts ADD COLUMN network TEXT',   // per-cluster route: { clusterName: auto|public|ssm }
 ];
 
 let impl = null;

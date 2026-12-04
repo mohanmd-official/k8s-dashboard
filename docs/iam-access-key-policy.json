@@ -4,25 +4,75 @@
     {
       "Sid": "EksLensDiscoverClusters",
       "Effect": "Allow",
-      "Action": ["eks:ListClusters", "eks:DescribeCluster", "ec2:DescribeRegions", "sts:GetCallerIdentity"],
+      "Action": [
+        "eks:ListClusters",
+        "eks:DescribeCluster",
+        "ec2:DescribeRegions",
+        "sts:GetCallerIdentity"
+      ],
       "Resource": "*"
     },
     {
       "Sid": "EksLensLivePrices",
       "Effect": "Allow",
-      "Action": ["pricing:GetProducts", "ec2:DescribeSpotPriceHistory"],
+      "Action": [
+        "pricing:GetProducts",
+        "ec2:DescribeSpotPriceHistory"
+      ],
       "Resource": "*"
     },
     {
       "Sid": "EksLensSecretsManagerRead",
       "Effect": "Allow",
-      "Action": ["secretsmanager:ListSecrets", "secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue"],
+      "Action": [
+        "secretsmanager:ListSecrets",
+        "secretsmanager:DescribeSecret",
+        "secretsmanager:GetSecretValue"
+      ],
       "Resource": "*"
     },
     {
       "Sid": "EksLensSecretsManagerWriteOptional",
       "Effect": "Allow",
-      "Action": ["secretsmanager:PutSecretValue", "secretsmanager:CreateSecret", "secretsmanager:TagResource"],
+      "Action": [
+        "secretsmanager:PutSecretValue",
+        "secretsmanager:CreateSecret",
+        "secretsmanager:TagResource"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "TunnelToPrivateClusters",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:StartSession"
+      ],
+      "Resource": [
+        "arn:aws:ec2:*:*:instance/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "ssm:resourceTag/eks-lens-tunnel": "true"
+        }
+      }
+    },
+    {
+      "Sid": "PortForwardDocumentOnly",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:StartSession"
+      ],
+      "Resource": [
+        "arn:aws:ssm:*::document/AWS-StartPortForwardingSessionToRemoteHost"
+      ]
+    },
+    {
+      "Sid": "EndOwnSessionsAndFindTunnel",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:TerminateSession",
+        "ec2:DescribeInstances"
+      ],
       "Resource": "*"
     }
   ]

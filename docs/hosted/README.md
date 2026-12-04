@@ -1,4 +1,4 @@
-# EKS Lens as a hosted website (v0.3)
+# EKS Lens as a hosted website (v0.4)
 
 Run EKS Lens once in AWS and let people use it from any browser: they sign in, connect their own AWS accounts with an IAM role, and see only their own clusters. Nothing is installed or configured on anyone's laptop.
 
@@ -15,6 +15,25 @@ Run EKS Lens once in AWS and let people use it from any browser: they sign in, c
                                       │
                          RDS PostgreSQL: users, sessions, accounts, cost history, activity log
 ```
+
+## 0. Test it on your laptop first
+
+The laptop runs exactly what the cloud will run, with one difference: the server reaches the hub role `eks-lens-hub` through a small IAM user instead of Pod Identity. Customers' roles trust `eks-lens-hub` in both cases, so nothing changes for them when you move to EKS.
+
+```
+ Laptop:  eks-lens-local (IAM user, keys saved in the app) ─AssumeRole─▶ eks-lens-hub
+ Hosted:  EKS Pod Identity ─────────────────────────────────────────────▶ eks-lens-hub
+                                                                              │ AssumeRole + customer's External ID
+                                                                              ▼
+                                                              customer role eks-lens-xxxx ──▶ EKS clusters
+```
+
+1. Once, in your own account (203874373290): create the role `eks-lens-hub` and the user `eks-lens-local`, either with `deploy/terraform/hub` (`terraform apply`, leave `hub_cluster_name` empty) or by following **AWS accounts → Server identity → Create the hub role and the local user** in the app. Create an access key for `eks-lens-local`.
+2. Start in hosted mode: `npm run start:hosted` and open http://localhost:8080. Create the admin account.
+3. **AWS accounts → Server identity**: hub role ARN `arn:aws:iam::203874373290:role/eks-lens-hub` + the `eks-lens-local` key → **Check and save**.
+4. Act as a customer: **Connect AWS account → Don't have a role yet? → Download the CloudFormation template**, create the stack in the account to connect (enter its cluster names), paste the `RoleArn` output, **Test connection**, **Connect**.
+
+When you host it later: delete the `eks-lens-local` key and user (or `local_test_user = false`), set `hub_cluster_name`, and deploy. The database (users, accounts) can be moved over or started fresh.
 
 ## 1. What a user sees
 
@@ -44,8 +63,8 @@ Prerequisites: an EKS cluster to host it (e.g. `cd-internal-shared-eks`) with th
 ```bash
 # 1. Hub identity (once, in the hosting account)
 cd deploy/terraform/hub
-terraform apply -var hub_cluster_name=cd-internal-shared-eks
-#   -> role eks-lens-hub, may assume arn:aws:iam::*:role/eks-lens-* (each still protected by External IDs)
+terraform apply -var hub_cluster_name=<hosting-cluster> -var local_test_user=false
+#   -> role eks-lens-hub (Pod Identity), may assume arn:aws:iam::*:role/eks-lens-* (each still protected by External IDs)
 
 # 2. Database + encryption key secrets
 kubectl create namespace eks-lens
@@ -53,8 +72,8 @@ kubectl -n eks-lens create secret generic eks-lens-db  --from-literal=url='postg
 kubectl -n eks-lens create secret generic eks-lens-key --from-literal=key="$(openssl rand -base64 32)"
 
 # 3. Image
-docker build -f deploy/Dockerfile -t <acct>.dkr.ecr.<region>.amazonaws.com/eks-lens:0.3.0 .
-docker push <acct>.dkr.ecr.<region>.amazonaws.com/eks-lens:0.3.0
+docker build -f deploy/Dockerfile -t <acct>.dkr.ecr.<region>.amazonaws.com/eks-lens:0.5.0 .
+docker push <acct>.dkr.ecr.<region>.amazonaws.com/eks-lens:0.5.0
 
 # 4. App (edit image, hostname, certificate ARN first)
 kubectl apply -f deploy/k8s/eks-lens.yaml
@@ -73,12 +92,13 @@ The pod calls each cluster's Kubernetes API endpoint, exactly like `kubectl` doe
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `DEPLOYMENT_MODE` | `local` (image: `hosted`) | `hosted` hides AWS CLI profile / default-credential accounts and forces per-user External IDs |
+| `DEPLOYMENT_MODE` | `local` (image: `hosted`) | `hosted`: users connect with an IAM role only, External ID forced per user. `npm run start:hosted` runs this on a laptop |
+| `ALLOW_ACCESS_KEYS` | `false` | Hosted only: also offer access key + secret on the Connect form |
 | `SIGNUP_MODE` | `approval` | `approval`: admin approves new users. `open`: anyone can sign up. `closed`: only admins add users |
 | `DATABASE_URL` | SQLite file | PostgreSQL connection string (use it for any hosted install) |
 | `EKSL_SECRET_KEY` | `data/secret.key` | 32-byte base64 key that encrypts stored access keys |
 | `COOKIE_SECURE` | auto (HTTPS) | Force the `Secure` cookie flag |
-| `HUB_ROLE_ARN` | detected | Override the identity shown to users (detected from Pod Identity) |
+| `HUB_ROLE_ARN` | empty | The role customers trust (`eks-lens-hub`). Can also be set in the app (Server identity), which wins. If the server is already that role (Pod Identity) it is used directly, otherwise the server assumes it |
 | `CFN_TEMPLATE_URL` | empty | Public S3 URL of the template, enables the Launch stack button |
 | `FLEET_REFRESH_SECONDS` | `300` | How often the fleet overview refreshes each cluster |
 | `WRITE_ENABLED`, `WRITE_ALLOWED_USERS`, `EXEC_ALLOWED_USERS`, `REVEAL_ALLOWED_USERS` | on / everyone | Limit changes, shells and secret values to named emails |

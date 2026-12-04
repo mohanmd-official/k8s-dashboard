@@ -1,0 +1,89 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::LanguageExtensions
+Description: >
+  EKS Lens SSM tunnel: a tiny instance inside a VPC so EKS Lens can reach PRIVATE EKS API endpoints
+  through AWS Systems Manager. No inbound ports, no SSH, no public IP. One per VPC is enough for all
+  clusters in that VPC. Deploy it in the cluster's account and region.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The cluster's VPC (EKS > cluster > Networking).
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: A PRIVATE subnet in that VPC with outbound internet (NAT gateway) or VPC endpoints for ssm, ssmmessages and ec2messages.
+  ClusterSecurityGroupIds:
+    Type: List<AWS::EC2::SecurityGroup::Id>
+    Description: Cluster security group of each private cluster in this VPC (EKS > cluster > Networking > Cluster security group). Gets an inbound rule for 443 from the tunnel.
+  InstanceType:
+    Type: String
+    Default: t4g.nano
+    AllowedValues: [t4g.nano, t4g.micro, t3.nano, t3.micro]
+    Description: t4g = ARM (cheapest, ~$3/month). Use t3.* in regions without Graviton.
+  LatestAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: Amazon Linux 2023 (SSM agent built in). For t3.* use /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  TunnelRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: EKS Lens SSM tunnel instance
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+
+  TunnelProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref TunnelRole]
+
+  TunnelSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EKS Lens SSM tunnel (no inbound)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: "SSM and EKS API (HTTPS only)" }
+      Tags:
+        - { Key: Name, Value: eks-lens-tunnel }
+
+  Fn::ForEach::ClusterSg:
+    - Sg
+    - !Ref ClusterSecurityGroupIds
+    - "Allow443&{Sg}":
+        Type: AWS::EC2::SecurityGroupIngress
+        Properties:
+          GroupId: !Ref Sg
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref TunnelSecurityGroup
+          Description: EKS Lens SSM tunnel to the private API endpoint
+
+  TunnelInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmi
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetId
+      IamInstanceProfile: !Ref TunnelProfile
+      SecurityGroupIds: [!Ref TunnelSecurityGroup]
+      MetadataOptions: { HttpTokens: required, HttpEndpoint: enabled }
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true }
+      Tags:
+        - { Key: Name, Value: eks-lens-tunnel }
+        - { Key: eks-lens-tunnel, Value: "true" }
+
+Outputs:
+  InstanceId:
+    Description: EKS Lens finds this instance by its eks-lens-tunnel=true tag; nothing to paste.
+    Value: !Ref TunnelInstance

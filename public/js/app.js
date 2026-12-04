@@ -55,7 +55,7 @@ function renderTree() {
         <button class="cl ${S.current === c.id ? 'active' : ''}" data-id="${esc(c.id)}" role="treeitem" type="button" title="${esc(c.error || c.id)}">
           <span class="dot ${c.status === 'ACTIVE' ? '' : c.status === 'UPDATING' || c.status === 'CREATING' ? 'warn' : c.status === 'EMPTY' ? 'off' : 'err'}"></span>
           <span class="nm">${esc(c.name)}</span>
-          <span class="meta">${c.status === 'ERROR' ? 'check the account' : c.status === 'EMPTY' ? esc(c.region) : `${esc(c.region)} · v${esc(c.version || '?')}`}</span>
+          <span class="meta">${c.status === 'ERROR' ? 'check the account' : c.status === 'EMPTY' ? esc(c.region) : `${esc(c.region)} · v${esc(c.version || '?')}${c.route === 'ssm' ? ' · private (SSM)' : ''}`}</span>
         </button>`).join('')}
     </div>`).join('');
   $('#fleetBtn').classList.toggle('active', S.current === 'fleet');
@@ -536,7 +536,7 @@ function renderAccounts() {
     }).join('')}</div>` : `<div class="card empty">No AWS accounts yet. Click <b>Connect AWS account</b>: it takes about 3 minutes with the CloudFormation template.</div>`}
     ${S.meta.user?.role === 'admin' ? `<div class="card method hub-card" style="margin-top:16px">
       <div class="section-h" style="margin-bottom:8px">Server identity <span class="muted small">(admins only)</span></div>
-      <p>The one AWS identity EKS Lens uses to assume every connected role. ${S.meta.hub?.arn ? `Now: <code>${esc(S.meta.hub.arn)}</code>${S.meta.hub.source === 'keys' ? ' (keys saved in EKS Lens)' : ' (from the machine EKS Lens runs on)'}` : '<b>Not set.</b> Role connections won\'t work until it is.'}</p>
+      <p>The role every customer's role trusts. ${S.meta.hub?.arn ? `Now: <code>${esc(S.meta.hub.arn)}</code>${S.meta.hub.source === 'keys' ? ' (reached with keys saved in EKS Lens, for local testing)' : ' (the identity EKS Lens runs as)'}` : `<b>Not working.</b> Role connections fail until it is set${S.meta.hub?.error ? `: ${esc(S.meta.hub.error)}` : ''}.`}</p>
       <button class="btn sm" data-hub-setup type="button">${S.meta.hub?.arn ? 'Change' : 'Set server identity'}</button>
     </div>` : ''}
     <div class="card method" style="margin-top:16px">
@@ -546,43 +546,52 @@ function renderAccounts() {
     </div>`;
 }
 
-// Server identity: the IAM user whose keys EKS Lens uses to assume users' roles. Set once by an admin.
+// Server identity: the hub role every customer role trusts, and (when not running in AWS) the small
+// IAM user whose keys let this server assume it. Set once by an admin.
 async function hubForm() {
-  let cur = { source: 'default', hub: S.meta.hub || {} };
+  let cur = { source: 'default', roleArn: '', hub: S.meta.hub || {} };
   try { cur = await api.admin.hub(); } catch { /* show the form anyway */ }
-  const acct = cur.hub?.account || '<this-account-id>';
-  const policy = JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: 'sts:AssumeRole', Resource: 'arn:aws:iam::*:role/eks-lens-*' }] }, null, 2);
+  const acct = (cur.roleArn || cur.hub?.arn || '').split(':')[4] || '<your-account-id>';
+  const userPolicy = JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: 'sts:AssumeRole', Resource: `arn:aws:iam::${acct}:role/eks-lens-hub` }] }, null, 2);
+  const hubTrust = JSON.stringify({ Version: '2012-10-17', Statement: [
+    { Sid: 'HostedOnEks', Effect: 'Allow', Principal: { Service: 'pods.eks.amazonaws.com' }, Action: ['sts:AssumeRole', 'sts:TagSession'] },
+    { Sid: 'LocalTesting', Effect: 'Allow', Principal: { AWS: `arn:aws:iam::${acct}:user/eks-lens-local` }, Action: 'sts:AssumeRole' }] }, null, 2);
+  const hubPolicy = JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: 'sts:AssumeRole', Resource: 'arn:aws:iam::*:role/eks-lens-*' }] }, null, 2);
   const card = openModal(`<header><h3>Server identity</h3><button class="ghost" data-mclose type="button">Close</button></header>
     <form class="body connect" id="hubForm" autocomplete="off">
-      <p class="muted" style="margin:0">EKS Lens signs in as <b>one IAM user</b> and uses it only to assume the roles people connect. Every client role trusts this user, so you never need SSO or a separate setup per client.</p>
-      ${cur.hub?.arn ? `<div class="result">Current: <code>${esc(cur.hub.arn)}</code> ${cur.source === 'keys' ? `· key ${esc(cur.accessKeyId || '')}` : '· from the machine EKS Lens runs on'}</div>` : '<div class="note warn">Not set yet.</div>'}
-      <details class="guide"><summary>Create the IAM user (once, about 2 minutes)</summary>
+      <p class="muted" style="margin:0">Every customer's role trusts <b>one role</b>: <code>eks-lens-hub</code>. When EKS Lens runs on EKS it <i>is</i> that role (Pod Identity, no keys). On a laptop, a small IAM user assumes it first. Customers see the same ARN either way, so nothing changes for them when you move to the cloud.</p>
+      ${cur.hub?.arn ? `<div class="result">Customers trust: <code>${esc(cur.hub.arn)}</code>${cur.source === 'keys' ? ` · reached with key ${esc(cur.accessKeyId || '')}` : ''}</div>`
+        : `<div class="note warn">Not working yet${cur.hub?.error ? `: ${esc(cur.hub.error)}` : ''}.</div>`}
+      <details class="guide"><summary>Create the hub role and the local user (once, about 5 minutes)</summary>
         <ol>
-          <li>In your own AWS account: <b>IAM → Users → Create user</b>, name <code>eks-lens-hub</code>, no console access, no permissions.</li>
-          <li>Open the user → <b>Add permissions → Create inline policy → JSON</b>, paste this, name it <code>AssumeEksLensRoles</code>:<pre class="code">${esc(policy)}</pre></li>
-          <li><b>Security credentials → Create access key → Application running outside AWS</b>. Paste the key below.</li>
+          <li><b>IAM → Roles → Create role → Custom trust policy</b>, paste, name it <code>eks-lens-hub</code>:<pre class="code">${esc(hubTrust)}</pre></li>
+          <li>On the role: <b>Add permissions → Create inline policy → JSON</b>, name <code>AssumeCustomerRoles</code>:<pre class="code">${esc(hubPolicy)}</pre></li>
+          <li><b>IAM → Users → Create user</b> <code>eks-lens-local</code> (no console access). Inline policy <code>AssumeHubRole</code>:<pre class="code">${esc(userPolicy)}</pre></li>
+          <li>On the user: <b>Security credentials → Create access key → Application running outside AWS</b>. Paste it below.</li>
         </ol>
+        <p class="muted small">Create the user first if IAM complains that the principal in step 1 doesn't exist, then the role.</p>
       </details>
+      <label class="field"><span>Hub role ARN <small>(what customers trust)</small></span><input name="roleArn" value="${esc(cur.roleArn || '')}" placeholder="arn:aws:iam::${esc(acct)}:role/eks-lens-hub" spellcheck="false"></label>
       <div class="form">
-        <label class="field"><span>Access key ID</span><input name="accessKeyId" placeholder="AKIA…" spellcheck="false" required></label>
-        <label class="field"><span>Secret access key</span><input name="secretAccessKey" type="password" spellcheck="false" required></label>
+        <label class="field"><span>Access key ID <small>(local only)</small></span><input name="accessKeyId" placeholder="${cur.accessKeyId ? `${esc(cur.accessKeyId)} (leave blank to keep)` : 'AKIA…'}" spellcheck="false"></label>
+        <label class="field"><span>Secret access key</span><input name="secretAccessKey" type="password" placeholder="${cur.accessKeyId ? '•••••••• (leave blank to keep)' : ''}" spellcheck="false"></label>
       </div>
-      <p class="muted small" style="margin:0">Stored encrypted in the EKS Lens database. The user can do nothing except assume roles named <code>eks-lens-*</code>, and each of those still requires its External ID.</p>
+      <p class="muted small" style="margin:0">Keys are stored encrypted. That user can only assume <code>eks-lens-hub</code>; the hub can only assume roles named <code>eks-lens-*</code>, and each customer role also requires that customer's External ID. Leave the keys empty when EKS Lens runs in AWS.</p>
       <div id="hubOut"></div>
     </form>
-    <footer>${cur.source === 'keys' ? '<button class="btn danger" id="hubClear" type="button">Remove saved keys</button>' : ''}<span class="grow"></span><button class="btn primary" id="hubSave" type="button">Check and save</button></footer>`);
+    <footer>${cur.source === 'keys' || cur.roleFrom === 'app' ? '<button class="btn danger" id="hubClear" type="button">Remove</button>' : ''}<span class="grow"></span><button class="btn primary" id="hubSave" type="button">Check and save</button></footer>`);
   const form = card.querySelector('#hubForm'); const out = card.querySelector('#hubOut');
   const done = async (msg) => { S.meta = await api.meta(); closeModal(); toast(msg); refresh(false); };
   card.querySelector('#hubSave').addEventListener('click', async (e) => {
     const f = new FormData(form);
-    e.target.disabled = true; out.innerHTML = '<div class="note">Checking the keys with AWS…</div>';
+    e.target.disabled = true; out.innerHTML = '<div class="note">Signing in and assuming the hub role…</div>';
     try {
-      const r = await api.admin.setHub({ accessKeyId: (f.get('accessKeyId') || '').trim(), secretAccessKey: (f.get('secretAccessKey') || '').trim() });
-      await done(`EKS Lens now signs in as ${r.hub?.arn || 'the new user'}`);
+      const r = await api.admin.setHub({ roleArn: (f.get('roleArn') || '').trim(), accessKeyId: (f.get('accessKeyId') || '').trim(), secretAccessKey: (f.get('secretAccessKey') || '').trim() });
+      await done(`Customers now trust ${r.hub?.arn || 'the hub role'}`);
     } catch (err) { out.innerHTML = `<div class="result bad">${esc(err.message)}</div>`; e.target.disabled = false; }
   });
   card.querySelector('#hubClear')?.addEventListener('click', async () => {
-    try { await api.admin.clearHub(); await done('Saved keys removed'); } catch (err) { out.innerHTML = `<div class="result bad">${esc(err.message)}</div>`; }
+    try { await api.admin.clearHub(); await done('Server identity removed'); } catch (err) { out.innerHTML = `<div class="result bad">${esc(err.message)}</div>`; }
   });
 }
 
@@ -616,6 +625,7 @@ function accountForm(a) {
   const types = (S.meta.authTypes || ['role', 'keys']).filter((t) => t === 'role' || t === 'keys');
   if (a && !types.includes(a.authType)) types.push(a.authType); // editing an older profile/default account
   a ||= { authType: 'role', regions: ['all'], enabled: true };
+  const net = { ...(a.network || {}) }; // per-cluster route: auto | public | ssm
   const regs = new Set(a.regions || ['all']);
   const allOn = regs.has('all');
   const hubMissing = !S.meta.hub?.arn;
@@ -625,7 +635,7 @@ function accountForm(a) {
     <form class="body connect" id="accForm" autocomplete="off">
       <label class="field"><span>Connection name</span><input name="name" value="${esc(a.name || '')}" placeholder="e.g. cd-product-dev" required autofocus></label>
 
-      <div class="field"><span>Connect with</span>
+      <div class="field" ${types.length < 2 ? 'hidden' : ''}><span>Connect with</span>
         <div class="seg seg-full" role="radiogroup">
           ${types.map((t) => `<label class="${a.authType === t ? 'on' : ''}"><input type="radio" name="authType" value="${t}" ${a.authType === t ? 'checked' : ''}> ${t === 'role' ? 'IAM role' : t === 'keys' ? 'Access key and secret' : esc(AUTH_LABEL[t])}</label>`).join('')}
         </div>
@@ -698,7 +708,7 @@ function accountForm(a) {
       accessKeyId: (f.get('accessKeyId') || '').trim(), secretAccessKey: f.get('secretAccessKey') || '', sessionToken: f.get('sessionToken') || '',
       profile: (f.get('profile') || '').trim(), roleArn: t === 'role' ? (f.get('roleArn') || '').trim() : (t === 'keys' ? '' : a.roleArn || ''),
       externalId: t === 'role' ? (f.get('externalId') || '').trim() : (a.externalId || ''),
-      regions, clusters: (f.get('clusters') || '').split(',').map((x) => x.trim()).filter(Boolean), enabled: !!f.get('enabled'),
+      regions, clusters: (f.get('clusters') || '').split(',').map((x) => x.trim()).filter(Boolean), enabled: !!f.get('enabled'), network: net,
     };
   };
   const out = card.querySelector('#accTest');
@@ -706,10 +716,18 @@ function accountForm(a) {
     e.target.disabled = true; out.innerHTML = '<div class="note">Signing in and scanning regions for clusters…</div>';
     try {
       const r = await api.accounts.test(body());
-      const rows = r.clusters.map((c) => `<div class="result ${c.k8sAccess === 'ok' ? '' : 'bad'}">${esc(c.name)} <span class="muted">(${esc(c.region)})</span>: ${c.k8sAccess === 'ok' ? 'access OK' : esc(c.k8sAccess === 'no access entry' ? 'visible, but no access inside the cluster. Add an EKS access entry for this identity.' : c.k8sAccess)}</div>`).join('');
+      const NET = [['auto', 'Auto'], ['public', 'Public endpoint'], ['ssm', 'Private (SSM tunnel)']];
+      const rows = r.clusters.map((c) => `<div class="result net-row ${c.k8sAccess === 'ok' ? '' : 'bad'}">
+          <div>${esc(c.name)} <span class="muted">(${esc(c.region)} · ${c.publicAccess ? 'public endpoint' : 'private endpoint'} · via ${c.route === 'ssm' ? 'SSM tunnel' : 'public endpoint'})</span>: ${c.k8sAccess === 'ok' ? 'access OK' : esc(c.k8sAccess === 'no access entry' ? 'visible, but no access inside the cluster. Add an EKS access entry for this identity.' : c.k8sAccess)}</div>
+          <label class="net-pick"><span>Network</span><select data-net="${esc(c.name)}">${NET.map(([v, l]) => `<option value="${v}" ${(net[c.name] || 'auto') === v ? 'selected' : ''}>${l}${v === 'auto' ? ` (${c.publicAccess ? 'public' : 'SSM'})` : ''}</option>`).join('')}</select></label>
+        </div>`).join('');
       out.innerHTML = `<div class="result">Signed in to account ${esc(r.identity.account)} as ${esc(r.identity.arn.split('/').slice(-2).join('/'))}</div>
         ${r.clusterError ? `<div class="result bad">${esc(r.clusterError)}</div>` : (rows || `<div class="result bad">No EKS clusters found in ${esc((r.regionsScanned || []).length > 4 ? `${r.regionsScanned.length} regions` : (r.regionsScanned || []).join(', '))}.</div>`)}`;
       if (!form.name.value) form.name.value = `aws-${r.identity.account}`;
+      out.querySelectorAll('select[data-net]').forEach((sel) => sel.addEventListener('change', () => {
+        if (sel.value === 'auto') delete net[sel.dataset.net]; else net[sel.dataset.net] = sel.value;
+        card.querySelector('#accTestBtn').click(); // test again with the new route
+      }));
     } catch (err) { out.innerHTML = `<div class="result bad">${esc(err.message)}</div>`; }
     e.target.disabled = false;
   });

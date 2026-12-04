@@ -1,24 +1,34 @@
 // Kubernetes side: one authenticated client per EKS cluster, inventory collection,
 // metrics-server usage, and normalization into the shape public/js/shared/model.js expects.
 import * as k8s from '@kubernetes/client-node';
-import { eksToken } from './aws.js';
+import { eksToken, credentialsFor } from './aws.js';
+import { routeFor, tunnelFor } from './tunnel.js';
 import { priceNodes } from './pricing.js';
 
 const clients = new Map(); // clusterId -> { kc, exp }
 export const clearKubeClients = () => clients.clear();
 
 export async function kubeConfigFor(cluster, account) {
-  const hit = clients.get(cluster.id);
-  if (hit && hit.exp > Date.now()) return hit.kc;
+  // Public clusters: the endpoint directly. Private ones: an SSM tunnel on 127.0.0.1, with the TLS
+  // certificate still checked against the real endpoint name (tlsServerName).
+  const route = routeFor(cluster, account);
+  let server = cluster.endpoint; let tlsServerName;
+  if (route === 'ssm') {
+    const t = await tunnelFor(cluster, account, await credentialsFor(account));
+    server = t.server; tlsServerName = new URL(cluster.endpoint).hostname;
+  }
+  const ck = `${account?.id || ''}|${cluster.id}`;
+  const hit = clients.get(ck);
+  if (hit && hit.exp > Date.now() && hit.server === server) return hit.kc;
   const token = await eksToken(account, cluster.region, cluster.name);
   const kc = new k8s.KubeConfig();
   kc.loadFromOptions({
-    clusters: [{ name: cluster.id, server: cluster.endpoint, caData: cluster.caData, skipTLSVerify: false }],
+    clusters: [{ name: cluster.id, server, caData: cluster.caData, skipTLSVerify: false, ...(tlsServerName ? { tlsServerName } : {}) }],
     users: [{ name: 'eks-lens', token }],
     contexts: [{ name: cluster.id, cluster: cluster.id, user: 'eks-lens' }],
     currentContext: cluster.id,
   });
-  clients.set(cluster.id, { kc, exp: Date.now() + 10 * 60_000 }); // tokens live 15 min; refresh at 10
+  clients.set(ck, { kc, server, exp: Date.now() + 10 * 60_000 }); // tokens live 15 min; refresh at 10
   return kc;
 }
 

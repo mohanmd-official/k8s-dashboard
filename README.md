@@ -2,7 +2,11 @@
 
 A self-hosted web dashboard for many EKS clusters across many AWS accounts, in the Cloud Destinations theme. It shows what runs in every cluster, flags the `default` namespace and other problems, splits the cluster cost by namespace and deployment, shows live CPU/memory per pod, streams pod logs, opens a shell inside pods (like Lens), shows Kubernetes Secrets/ConfigMaps and AWS Secrets Manager, and lets you create and edit Deployments, Pods, Secrets and more.
 
-Version 0.3.0. Requires **Node.js 22.19 or newer**.
+Version 0.5.0. Requires **Node.js 22.19 or newer**.
+
+**New in 0.5:** private EKS clusters through an AWS Systems Manager tunnel, with a per-cluster Network setting (Auto / Public / Private). See [docs/private-clusters/README.md](docs/private-clusters/README.md).
+
+**New in 0.4:** customers' roles always trust one hub role (`eks-lens-hub`), on a laptop and when hosted, and hosted mode is IAM-role only. Test the cloud version locally with `npm run start:hosted`: see [docs/hosted/README.md](docs/hosted/README.md#0-test-it-on-your-laptop-first).
 
 **New in 0.3:** login page, a private workspace per user, admin approval of new users, and a **hosted mode**: run EKS Lens once in AWS and let people connect their own accounts with an IAM role (CloudFormation template + personal External ID), with nothing on their laptops. See [docs/hosted/README.md](docs/hosted/README.md).
 
