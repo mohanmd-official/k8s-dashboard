@@ -8,8 +8,13 @@ import { demoResources, demoReadObject, DEMO_SM, demoSmValue } from './shared/mo
 let staticMode = false;
 const tokenQS = () => { const t = new URLSearchParams(location.search).get('token'); return t ? `token=${encodeURIComponent(t)}&` : ''; };
 
+function toLogin() {
+  location.replace(`/login?next=${encodeURIComponent(location.pathname + location.hash)}`);
+  return new Promise(() => {}); // stop the caller while the page changes
+}
 async function getJSON(url) {
   const r = await fetch(url, { headers: { accept: 'application/json' } });
+  if (r.status === 401) return toLogin();
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `${r.status} ${r.statusText}`);
   return r.json();
 }
@@ -18,11 +23,13 @@ export async function meta() {
   try {
     const ctrl = new AbortController(); setTimeout(() => ctrl.abort(), 3000);
     const r = await fetch(`/api/meta?${tokenQS()}`, { signal: ctrl.signal });
+    if (r.status === 401) { staticMode = false; return toLogin(); }
     if (!r.ok || !(r.headers.get('content-type') || '').includes('json')) throw new Error('no server');
     return await r.json();
   } catch {
     staticMode = true;
-    return { demo: true, static: true, readOnly: false, user: 'preview', canExec: true, canWrite: true, canReveal: true, db: 'browser preview',
+    return { demo: true, static: true, readOnly: false, user: { name: 'Preview', email: 'preview@example.com', role: 'admin', externalId: 'eksl-preview0000000000000000' },
+      hub: { arn: 'arn:aws:iam::111111111111:role/eks-lens-hub' }, authTypes: ['role', 'keys'], hosted: true, canExec: true, canWrite: true, canReveal: true, db: 'browser preview',
       costModel: { cpuToMemCostRatio: 7.46, spotDiscount: 0.65 }, accounts: [...new Set(DEMO_CLUSTERS.map((c) => c.account))],
       kinds: { secrets: 'Secrets', configmaps: 'ConfigMaps', services: 'Services', ingresses: 'Ingresses', pvcs: 'Volumes (PVC)', hpas: 'Autoscalers (HPA)', cronjobs: 'CronJobs', jobs: 'Jobs', serviceaccounts: 'Service accounts', events: 'Events' } };
   }
@@ -116,6 +123,7 @@ function realSocket(url, binary = false) {
 async function send(method, url, body) {
   const sep = url.includes('?') ? '&' : '?';
   const r = await fetch(`${url}${tokenQS() ? sep + tokenQS().slice(0, -1) : ''}`, { method, headers: { 'content-type': 'application/json', accept: 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  if (r.status === 401) return toLogin();
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `${r.status} ${r.statusText}`);
   return j;
@@ -160,7 +168,7 @@ export const sm = {
   create: (cluster, region, body) => (staticMode ? Promise.resolve({ ok: true, demo: true }) : send('POST', '/api/sm/create', { cluster, region, ...body })),
 };
 export const history = (cluster, days = 30) => (staticMode ? Promise.resolve([]) : send('GET', `/api/history?${q({ cluster, days })}`));
-export const auditLog = () => (staticMode ? Promise.resolve([]) : send('GET', '/api/audit?limit=300'));
+export const auditLog = (all) => (staticMode ? Promise.resolve([]) : send('GET', `/api/audit?limit=300${all ? '&all=1' : ''}`));
 export const isStatic = () => staticMode;
 
 // Minimal YAML writer for the preview (the server uses the yaml package).
@@ -175,3 +183,17 @@ export function toYaml(v, ind = '') {
   return scalar(v);
   function scalar(x) { if (typeof x === 'string') return /^[\w./:@-]+$/.test(x) && !/^(true|false|null|\d+)$/.test(x) ? x : JSON.stringify(x); return String(x); }
 }
+
+// ------------------------------------------------------------------ v0.3: session, profile, admin
+export const logout = () => (staticMode ? Promise.resolve() : send('POST', '/api/auth/logout'));
+export const changePassword = (current, next) => (staticMode ? notInPreview() : send('POST', '/api/me/password', { current, next }));
+export const rotateExternalId = () => (staticMode ? notInPreview() : send('POST', '/api/me/external-id'));
+export const admin = {
+  users: () => (staticMode ? Promise.resolve([{ id: 'p1', email: 'preview@example.com', name: 'Preview', role: 'admin', status: 'active', createdAt: new Date().toISOString() }, { id: 'p2', email: 'new.engineer@example.com', name: 'New engineer', role: 'member', status: 'pending', createdAt: new Date().toISOString() }]) : send('GET', '/api/admin/users')),
+  create: (body) => (staticMode ? notInPreview() : send('POST', '/api/admin/users', body)),
+  update: (id, body) => (staticMode ? notInPreview() : send('PATCH', `/api/admin/users/${encodeURIComponent(id)}`, body)),
+  resetPassword: (id, password) => (staticMode ? notInPreview() : send('POST', `/api/admin/users/${encodeURIComponent(id)}/password`, { password })),
+  hub: () => (staticMode ? Promise.resolve({ source: 'default', hub: { arn: null } }) : send('GET', '/api/admin/hub')),
+  setHub: (body) => (staticMode ? notInPreview() : send('PUT', '/api/admin/hub', body)),
+  clearHub: () => (staticMode ? notInPreview() : send('DELETE', '/api/admin/hub')),
+};

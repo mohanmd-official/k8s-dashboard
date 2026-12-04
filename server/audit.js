@@ -1,27 +1,22 @@
 // Audit trail: one JSON line to stdout (ship to CloudWatch) and a row in the database.
+// `user` may be a user object ({ id, email }) or a plain string.
 import { db } from './db.js';
 
 export function audit(entry) {
   const ts = new Date().toISOString();
-  console.log(JSON.stringify({ ts, audit: true, ...entry }));
   const { event, user, cluster, ...rest } = entry;
-  if (db.dialect) db.run('INSERT INTO audit_log (ts, user_name, event, cluster_id, detail) VALUES ($1,$2,$3,$4,$5)', [ts, user || null, event, cluster || null, JSON.stringify(rest)]).catch(() => {});
-}
-
-/** Identity of the caller. Behind an ALB with OIDC auth, the ALB injects x-amzn-oidc-* headers. */
-export function userOf(req) {
-  const h = req.headers;
-  if (h['x-amzn-oidc-data']) {
-    try {
-      const payload = JSON.parse(Buffer.from(h['x-amzn-oidc-data'].split('.')[1], 'base64url').toString());
-      return payload.email || payload.preferred_username || payload.sub;
-    } catch { /* fall through */ }
+  const email = typeof user === 'object' && user ? user.email : user;
+  const userId = typeof user === 'object' && user ? user.id : null;
+  console.log(JSON.stringify({ ts, audit: true, event, user: email, cluster, ...rest }));
+  if (db.dialect) {
+    db.run('INSERT INTO audit_log (ts, user_name, user_id, event, cluster_id, detail) VALUES ($1,$2,$3,$4,$5,$6)',
+      [ts, email || null, userId, event, cluster || null, JSON.stringify(rest)]).catch(() => {});
   }
-  return h['x-amzn-oidc-identity'] || h['x-forwarded-email'] || h['x-forwarded-user'] || process.env.LOCAL_USER || 'local';
 }
 
-const list = (v) => (v || '').split(',').map((s) => s.trim()).filter(Boolean);
-const allowed = (envName, user) => { const a = list(process.env[envName]); return !a.length || a.includes(user); };
+const emailOf = (u) => (typeof u === 'object' && u ? u.email : u) || '';
+const list = (v) => (v || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+const allowed = (envName, user) => { const a = list(process.env[envName]); return !a.length || a.includes(emailOf(user).toLowerCase()); };
 
 /** Pod shell. READ_ONLY disables it; EXEC_ALLOWED_USERS restricts it. */
 export function canExec(cfg, user) {

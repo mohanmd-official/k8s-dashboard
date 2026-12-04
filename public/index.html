@@ -21,11 +21,12 @@
       <button id="fleetBtn" type="button"><span>Fleet overview</span><span class="count" id="fleetCount"></span></button>
       <button id="accountsBtn" type="button"><span>AWS accounts</span><span class="count" id="acctCount"></span></button>
       <button id="activityBtn" type="button"><span>Activity log</span></button>
+      <button id="usersBtn" type="button" hidden><span>Users</span></button>
     </nav>
     <div class="side-h">Clusters</div>
     <div class="tree" id="tree" role="tree" aria-label="AWS accounts and EKS clusters"></div>
     <div class="side-foot">
-      <span id="whoami" class="muted"></span>
+      <button id="whoami" class="ghost user-btn" type="button" title="Your account"></button>
       <span style="display:flex;gap:6px;align-items:center">
         <select id="fontPick" class="font-pick" aria-label="Font"><option value="">Inter + Poppins</option><option value="jakarta">Plus Jakarta Sans</option><option value="system">Apple system font</option><option value="plex">IBM Plex</option></select>
         <button class="ghost" id="themeBtn" type="button" title="Switch light / dark">Theme</button>

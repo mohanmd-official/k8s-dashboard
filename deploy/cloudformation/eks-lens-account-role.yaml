@@ -1,0 +1,101 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::LanguageExtensions
+Description: >
+  Connects this AWS account to EKS Lens. Creates an IAM role that only the EKS Lens server
+  (HubRoleArn) can assume, and only with your External ID, plus EKS access entries so the
+  role can read the clusters you list. Deploy it in each account and each region with clusters.
+
+Parameters:
+  HubRoleArn:
+    Type: String
+    Description: The EKS Lens server identity, a role or IAM user (shown on the Connect AWS account page).
+    AllowedPattern: "arn:aws[a-z-]*:iam::\\d{12}:(role|user)/.+"
+  ExternalId:
+    Type: String
+    Description: Your personal External ID from EKS Lens. Keeps other users from using this role.
+    MinLength: 10
+  RoleName:
+    Type: String
+    Default: "eks-lens-access"
+    Description: Name of the role to create. Must be unique in the account (one per EKS Lens user).
+  ClusterNames:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: EKS clusters in THIS region to give the role access to (comma-separated). Leave empty to skip.
+  ClusterAccessPolicy:
+    Type: String
+    Default: AmazonEKSClusterAdminPolicy
+    AllowedValues: [AmazonEKSClusterAdminPolicy, AmazonEKSAdminPolicy, AmazonEKSEditPolicy, AmazonEKSViewPolicy]
+    Description: What the dashboard may do inside the clusters. View = read-only (no secret values, no shell, no changes).
+  AllowSecretsManager:
+    Type: String
+    Default: "read"
+    AllowedValues: ["none", "read", "read-write"]
+    Description: Access to AWS Secrets Manager for the AWS Secrets tab.
+
+Conditions:
+  HasClusters: !Not [!Equals [!Join ["", !Ref ClusterNames], ""]]
+  SmRead: !Not [!Equals [!Ref AllowSecretsManager, "none"]]
+  SmWrite: !Equals [!Ref AllowSecretsManager, "read-write"]
+
+Resources:
+  EksLensRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: Read access for the EKS Lens dashboard
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Ref HubRoleArn }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "sts:ExternalId": !Ref ExternalId }
+      Policies:
+        - PolicyName: EksLensAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DiscoverClusters
+                Effect: Allow
+                Action: [eks:ListClusters, eks:DescribeCluster, ec2:DescribeRegions, sts:GetCallerIdentity]
+                Resource: "*"
+              - Sid: LivePrices
+                Effect: Allow
+                Action: [pricing:GetProducts, ec2:DescribeSpotPriceHistory]
+                Resource: "*"
+              - !If
+                - SmRead
+                - Sid: SecretsManagerRead
+                  Effect: Allow
+                  Action: [secretsmanager:ListSecrets, secretsmanager:DescribeSecret, secretsmanager:GetSecretValue]
+                  Resource: "*"
+                - !Ref AWS::NoValue
+              - !If
+                - SmWrite
+                - Sid: SecretsManagerWrite
+                  Effect: Allow
+                  Action: [secretsmanager:PutSecretValue, secretsmanager:CreateSecret, secretsmanager:TagResource]
+                  Resource: "*"
+                - !Ref AWS::NoValue
+
+  Fn::ForEach::Clusters:
+    - Cluster
+    - !Ref ClusterNames
+    - "AccessEntry&{Cluster}":
+        Type: AWS::EKS::AccessEntry
+        Condition: HasClusters
+        Properties:
+          ClusterName: !Ref Cluster
+          PrincipalArn: !GetAtt EksLensRole.Arn
+          Type: STANDARD
+          AccessPolicies:
+            - PolicyArn: !Sub "arn:${AWS::Partition}:eks::aws:cluster-access-policy/${ClusterAccessPolicy}"
+              AccessScope: { Type: cluster }
+
+Outputs:
+  RoleArn:
+    Description: Paste this into EKS Lens (Connect AWS account).
+    Value: !GetAtt EksLensRole.Arn

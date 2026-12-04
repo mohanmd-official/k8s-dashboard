@@ -2,7 +2,9 @@
 
 A self-hosted web dashboard for many EKS clusters across many AWS accounts, in the Cloud Destinations theme. It shows what runs in every cluster, flags the `default` namespace and other problems, splits the cluster cost by namespace and deployment, shows live CPU/memory per pod, streams pod logs, opens a shell inside pods (like Lens), shows Kubernetes Secrets/ConfigMaps and AWS Secrets Manager, and lets you create and edit Deployments, Pods, Secrets and more.
 
-Version 0.2.0. Requires **Node.js 22.19 or newer**.
+Version 0.3.0. Requires **Node.js 22.19 or newer**.
+
+**New in 0.3:** login page, a private workspace per user, admin approval of new users, and a **hosted mode**: run EKS Lens once in AWS and let people connect their own accounts with an IAM role (CloudFormation template + personal External ID), with nothing on their laptops. See [docs/hosted/README.md](docs/hosted/README.md).
 
 ## Quick start (your Mac)
 
@@ -11,6 +13,8 @@ npm ci
 npm run demo     # sample data, no AWS needed: http://localhost:8080
 npm start        # your real accounts:          http://localhost:8080
 ```
+
+The first time, the page asks you to create an account: the first account is the **admin**.
 
 Then open **AWS accounts → + Add AWS account** and add each account with one of:
 
@@ -90,6 +94,9 @@ It is a live run-rate (now × 730 h), not an invoice. Not included: Savings Plan
 | Env var | Default | Meaning |
 |---|---|---|
 | `PORT` / `HOST` | `8080` / `127.0.0.1` | Listen address. Local by default; the container uses `0.0.0.0` |
+| `DEPLOYMENT_MODE` | `local` | `hosted`: roles/keys only, per-user External ID forced (see docs/hosted) |
+| `SIGNUP_MODE` | `approval` | `approval`, `open` or `closed` |
+| `FLEET_REFRESH_SECONDS` | `300` | Fleet overview refresh per cluster |
 | `DEMO_MODE` | `false` | Sample data, no AWS calls |
 | `DATABASE_URL` | empty (SQLite) | PostgreSQL connection string |
 | `EKSL_SECRET_KEY` | `data/secret.key` | 32-byte base64 key that encrypts stored access keys |
@@ -98,7 +105,6 @@ It is a live run-rate (now × 730 h), not an invoice. Not included: Savings Plan
 | `WRITE_ALLOWED_USERS`, `EXEC_ALLOWED_USERS`, `REVEAL_ALLOWED_USERS` | empty (everyone) | Comma-separated SSO emails allowed to change things, open shells, show secret values |
 | `REVEAL_SECRETS` | `true` | `false` hides all secret values |
 | `ACCOUNTS_FILE` | `config/accounts.yaml` | Optional file-based accounts (read-only in the UI) |
-| `AUTH_TOKEN` | empty | Simple shared token for lab use. Use ALB OIDC in production |
 
 ## Deploy for the company
 
@@ -112,7 +118,9 @@ Or run locally in Docker: `docker compose up --build`.
 
 ## Code map
 
-- `server/accounts.js`, `server/crypto.js`, `server/db.js` – account registry, encryption, SQLite/PostgreSQL
+- `server/auth.js` – users, sessions, login, admin approval
+- `server/accounts.js`, `server/crypto.js`, `server/db.js` – per-user accounts, encryption, SQLite/PostgreSQL
+- `deploy/cloudformation/eks-lens-account-role.yaml` – role + EKS access entries for connecting an account
 - `server/aws.js` – sign-in, role assumption, region and cluster discovery, EKS tokens
 - `server/pricing.js` – Price List API, spot prices, cache
 - `server/kube.js` – inventory; `server/resources.js` – list/read/apply/delete/scale/restart

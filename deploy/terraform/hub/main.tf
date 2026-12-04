@@ -14,8 +14,9 @@ variable "service_account" {
   default = "eks-lens"
 }
 variable "spoke_role_arns" {
-  description = "arn:aws:iam::<acct>:role/eks-lens-spoke for every account to view (include the hub account itself)"
+  description = "Roles EKS Lens may assume. Default: any role named eks-lens-* in any account (each user's role is still protected by their own External ID)."
   type        = list(string)
+  default     = ["arn:aws:iam::*:role/eks-lens-*"]
 }
 
 data "aws_iam_policy_document" "trust" {
@@ -38,6 +39,11 @@ data "aws_iam_policy_document" "hub" {
     sid       = "AssumeSpokes"
     actions   = ["sts:AssumeRole"]
     resources = var.spoke_role_arns
+  }
+  statement {
+    sid       = "ShowOwnArnOnOnboardingPage"
+    actions   = ["iam:GetRole"]
+    resources = ["arn:aws:iam::*:role/eks-lens-hub"]
   }
 }
 

@@ -17,6 +17,7 @@ services:
       AWS_REGION: ${AWS_REGION:-ap-south-1}
       READ_ONLY: ${READ_ONLY:-false}
       HOST: 0.0.0.0
+      DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-local}   # local allows AWS CLI profiles; hosted = roles/keys only
       # DATABASE_URL: postgres://user:pass@host:5432/ekslens   # optional: use PostgreSQL instead of SQLite
     volumes:
       - ./config:/app/config:ro

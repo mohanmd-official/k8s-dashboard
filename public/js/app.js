@@ -18,7 +18,7 @@ const S = {
   sort: { ns: ['monthly', -1], wl: ['monthly', -1], pods: ['monthly', -1], nodes: ['hourlyPrice', -1] },
   accounts: [], audit: [], cfgKind: store.get('cfgKind', 'secrets'), cfgRows: null, cfgKey: '', smRows: null, smKey: '', smRegion: '',
 };
-const PAGES = ['fleet', 'accounts', 'activity'];
+const PAGES = ['fleet', 'accounts', 'activity', 'users'];
 
 // ------------------------------------------------------------------ boot
 async function boot() {
@@ -30,13 +30,18 @@ async function boot() {
   $('#fontPick').addEventListener('change', (e) => { const v = e.target.value; if (v) document.documentElement.dataset.font = v; else delete document.documentElement.dataset.font; store.set('font', v); activeSession?.fit?.(); });
   S.meta = await api.meta();
   $('#modeTag').textContent = S.meta.static ? 'preview · sample data' : S.meta.demo ? 'demo mode' : '';
-  $('#whoami').textContent = S.meta.user && S.meta.user !== 'anonymous' ? S.meta.user : '';
+  const me = S.meta.user || {};
+  $('#whoami').textContent = me.name || me.email || '';
+  $('#whoami').title = me.email ? `${me.email} · ${me.role}` : '';
+  $('#usersBtn').hidden = me.role !== 'admin';
   S.clusters = await api.clusters();
   api.accounts.list().then((a) => { S.accounts = a; $('#acctCount').textContent = a.length; }).catch(() => {});
   renderTree();
   const last = store.get('cluster', null);
   select(S.clusters.find((c) => c.id === last) || PAGES.includes(last) ? last : (S.clusters.length ? 'fleet' : 'accounts'));
-  setInterval(() => { if ($('#autoRefresh').checked && !['kubectl', 'config', 'awssec'].includes(S.view) && !PAGES.slice(1).includes(S.current) && $('#modal').hidden) refresh(false); }, 30_000);
+  // Auto-refresh only the cluster on screen, and never while the tab is hidden (saves API traffic).
+  setInterval(() => { if (!document.hidden && $('#autoRefresh').checked && !['kubectl', 'config', 'awssec'].includes(S.view) && !PAGES.slice(1).includes(S.current) && $('#modal').hidden) refresh(false); }, 30_000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && $('#autoRefresh').checked && S.current && !PAGES.slice(1).includes(S.current)) refresh(false); });
 }
 
 function renderTree() {
@@ -56,6 +61,7 @@ function renderTree() {
   $('#fleetBtn').classList.toggle('active', S.current === 'fleet');
   $('#accountsBtn').classList.toggle('active', S.current === 'accounts');
   $('#activityBtn').classList.toggle('active', S.current === 'activity');
+  $('#usersBtn').classList.toggle('active', S.current === 'users');
 }
 
 async function select(id) {
@@ -71,7 +77,8 @@ async function refresh(force) {
   try {
     if (S.current === 'fleet') S.fleet = await api.fleet();
     else if (S.current === 'accounts') { S.accounts = await api.accounts.list(); $('#acctCount').textContent = S.accounts.length; }
-    else if (S.current === 'activity') S.audit = await api.auditLog();
+    else if (S.current === 'activity') S.audit = await api.auditLog(S.auditAll);
+    else if (S.current === 'users') S.users = await api.admin.users();
     else { S.snap = await api.snapshot(S.current, force); if (force) { S.cfgKey = ''; S.smKey = ''; } }
     S.error = null;
   } catch (e) { S.error = e.message; }
@@ -85,7 +92,8 @@ function renderHeader() {
   $('#crumbs').innerHTML = S.current === 'fleet'
     ? `<h1>Fleet overview</h1><span class="chip">${new Set(S.clusters.map((x) => x.account)).size} AWS accounts</span><span class="chip">${S.clusters.filter((x) => x.status === 'ACTIVE').length} EKS clusters</span>`
     : S.current === 'accounts' ? `<h1>AWS accounts</h1><span class="chip">${S.accounts.length} connected</span>`
-    : S.current === 'activity' ? '<h1>Activity log</h1><span class="chip">who viewed or changed what</span>'
+    : S.current === 'activity' ? `<h1>Activity log</h1><span class="chip">${S.auditAll ? 'all users' : 'your actions'}</span>`
+    : S.current === 'users' ? `<h1>Users</h1><span class="chip">${(S.users || []).length} users</span>`
     : c ? `<h1>${esc(c.name)}</h1><span class="chip">${esc(c.account)} · ${esc(c.accountId)}</span><span class="chip">${esc(c.region)}</span><span class="chip">Kubernetes ${esc(c.version)}</span>` : '';
   $('#updated').textContent = S.loading ? 'Loading…' : S.snap && S.current !== 'fleet' ? `Updated ${new Date(S.snap.generatedAt).toLocaleTimeString()}` : '';
 }
@@ -97,6 +105,7 @@ function render() {
   if (S.current === 'fleet') { el.innerHTML = renderFleet(); return; }
   if (S.current === 'accounts') { el.innerHTML = renderAccounts(); return; }
   if (S.current === 'activity') { el.innerHTML = renderActivity(); return; }
+  if (S.current === 'users') { el.innerHTML = renderUsers(); return; }
   if (!S.snap) { el.innerHTML = '<div class="empty">Loading cluster…</div>'; return; }
   const t = S.snap.totals;
   const demo = S.meta.demo ? `<div class="banner demo">${S.meta.static ? 'Preview with sample data. Logs, shell and kubectl are simulated. Deploy the server to connect real AWS accounts.' : 'Demo mode: sample data, simulated logs and shell.'}</div>` : '';
@@ -504,103 +513,299 @@ async function afterChange(msg) {
 }
 
 // ================================================================== Accounts page
+const AUTH_LABEL = { role: 'IAM role (recommended)', keys: 'Access key and secret', profile: 'AWS CLI profile (this machine)', default: 'Server default credentials' };
 function renderAccounts() {
   const list = S.accounts || [];
-  const authLabel = { keys: 'Access key', profile: 'AWS CLI profile', default: 'Default credentials' };
-  return `<div class="page-h"><div><h2>AWS accounts</h2><div class="muted small">Every account here is scanned for EKS clusters and shown together in the Fleet overview.</div></div>
-      <button class="btn primary" data-acc-new type="button">+ Add AWS account</button></div>
-    ${S.meta.static ? '<div class="banner demo">Browser preview: these are sample accounts. Run the app to add real ones.</div>' : ''}
+  return `<div class="page-h"><div><h2>Your AWS accounts</h2><div class="muted small">Only you can see these accounts and their clusters. They all appear together in the Fleet overview.</div></div>
+      <button class="btn primary" data-acc-new type="button">+ Connect AWS account</button></div>
+    ${S.meta.static ? '<div class="banner demo">Browser preview: these are sample accounts. Run the app to connect real ones.</div>' : ''}
     ${list.length ? `<div class="acc-grid">${list.map((a) => {
-      const cl = S.clusters.filter((c) => c.account === a.name);
+      const cl = S.clusters.filter((c) => c.accountKey === a.id || (!c.accountKey && c.account === a.name));
       const bad = cl.find((c) => c.status === 'ERROR');
       return `<div class="acc-card">
         <h3><span>${esc(a.name)}</span>${a.enabled ? (bad ? '<span class="pill error">Sign-in failed</span>' : '<span class="pill ok">Connected</span>') : '<span class="pill done">Disabled</span>'}</h3>
         <div class="row"><span>Account ID</span><span>${esc(a.accountId || '–')}</span></div>
-        <div class="row"><span>Sign-in</span><span>${esc(authLabel[a.authType] || a.authType)}${a.profile ? ` · ${esc(a.profile)}` : ''}${a.accessKeyId ? ` · ${esc(a.accessKeyId)}` : ''}</span></div>
-        ${a.roleArn ? `<div class="row"><span>Assumes role</span><span>${esc(a.roleArn.split('/').pop())}</span></div>` : ''}
+        <div class="row"><span>Connected with</span><span>${esc(AUTH_LABEL[a.authType] || a.authType)}${a.profile ? ` · ${esc(a.profile)}` : ''}${a.accessKeyId ? ` · ${esc(a.accessKeyId)}` : ''}</span></div>
+        ${a.roleArn ? `<div class="row"><span>Role</span><span>${esc(a.roleArn.split('/').pop())}</span></div>` : ''}
         <div class="row"><span>Regions</span><span>${esc((a.regions || []).join(', '))}</span></div>
         <div class="row"><span>Clusters</span><span>${cl.filter((c) => c.status === 'ACTIVE').map((c) => esc(c.name)).join(', ') || (bad ? '–' : 'none found')}</span></div>
         ${bad ? `<div class="note warn">${esc(bad.error || 'Could not sign in')}</div>` : ''}
         <div class="acts">${a.source === 'db' ? `<button class="btn sm" data-acc-edit="${esc(a.id)}" type="button">Edit</button><button class="btn sm danger" data-acc-del="${esc(a.id)}" type="button">Remove</button>`
-          : '<span class="muted small">From config/accounts.yaml</span>'}</div>
+          : '<span class="muted small">From config/accounts.yaml (admins only)</span>'}</div>
       </div>`;
-    }).join('')}</div>` : `<div class="card empty">No AWS accounts yet. Add one with an access key or an AWS CLI profile.</div>`}
+    }).join('')}</div>` : `<div class="card empty">No AWS accounts yet. Click <b>Connect AWS account</b>: it takes about 3 minutes with the CloudFormation template.</div>`}
+    ${S.meta.user?.role === 'admin' ? `<div class="card method hub-card" style="margin-top:16px">
+      <div class="section-h" style="margin-bottom:8px">Server identity <span class="muted small">(admins only)</span></div>
+      <p>The one AWS identity EKS Lens uses to assume every connected role. ${S.meta.hub?.arn ? `Now: <code>${esc(S.meta.hub.arn)}</code>${S.meta.hub.source === 'keys' ? ' (keys saved in EKS Lens)' : ' (from the machine EKS Lens runs on)'}` : '<b>Not set.</b> Role connections won\'t work until it is.'}</p>
+      <button class="btn sm" data-hub-setup type="button">${S.meta.hub?.arn ? 'Change' : 'Set server identity'}</button>
+    </div>` : ''}
     <div class="card method" style="margin-top:16px">
-      <div class="section-h" style="margin-bottom:8px">What each account needs</div>
-      <p>An IAM user or role with read access to EKS (<code>eks:ListClusters</code>, <code>eks:DescribeCluster</code>), plus <code>pricing:GetProducts</code> and <code>ec2:DescribeSpotPriceHistory</code> for live prices, and <code>secretsmanager:ListSecrets</code> / <code>GetSecretValue</code> for the AWS Secrets tab.</p>
-      <p>Inside each cluster the same identity needs an <b>EKS access entry</b> (for example <code>AmazonEKSClusterAdminPolicy</code>, or <code>AmazonEKSViewPolicy</code> for read only). See <code>docs/iam-access-key-policy.json</code>.</p>
-      <p>Access keys are encrypted (AES-256) in the local database with the key in <code>data/secret.key</code>. Prefer short-lived SSO profiles where you can, and rotate access keys regularly.</p>
+      <div class="section-h" style="margin-bottom:8px">How connecting works</div>
+      <p>EKS Lens runs as its own AWS identity (<code>${esc(S.meta.hub?.arn || 'not detected yet')}</code>). For each account you create one IAM role that trusts that identity, but only together with <b>your personal External ID</b> <code>${esc(S.meta.user?.externalId || '')}</code>. Nobody else, including other EKS Lens users, can use your role.</p>
+      <p>The role also needs an <b>EKS access entry</b> on each cluster. The CloudFormation template creates both. No keys are stored and nothing runs on your laptop.</p>
     </div>`;
+}
+
+// Server identity: the IAM user whose keys EKS Lens uses to assume users' roles. Set once by an admin.
+async function hubForm() {
+  let cur = { source: 'default', hub: S.meta.hub || {} };
+  try { cur = await api.admin.hub(); } catch { /* show the form anyway */ }
+  const acct = cur.hub?.account || '<this-account-id>';
+  const policy = JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: 'sts:AssumeRole', Resource: 'arn:aws:iam::*:role/eks-lens-*' }] }, null, 2);
+  const card = openModal(`<header><h3>Server identity</h3><button class="ghost" data-mclose type="button">Close</button></header>
+    <form class="body connect" id="hubForm" autocomplete="off">
+      <p class="muted" style="margin:0">EKS Lens signs in as <b>one IAM user</b> and uses it only to assume the roles people connect. Every client role trusts this user, so you never need SSO or a separate setup per client.</p>
+      ${cur.hub?.arn ? `<div class="result">Current: <code>${esc(cur.hub.arn)}</code> ${cur.source === 'keys' ? `· key ${esc(cur.accessKeyId || '')}` : '· from the machine EKS Lens runs on'}</div>` : '<div class="note warn">Not set yet.</div>'}
+      <details class="guide"><summary>Create the IAM user (once, about 2 minutes)</summary>
+        <ol>
+          <li>In your own AWS account: <b>IAM → Users → Create user</b>, name <code>eks-lens-hub</code>, no console access, no permissions.</li>
+          <li>Open the user → <b>Add permissions → Create inline policy → JSON</b>, paste this, name it <code>AssumeEksLensRoles</code>:<pre class="code">${esc(policy)}</pre></li>
+          <li><b>Security credentials → Create access key → Application running outside AWS</b>. Paste the key below.</li>
+        </ol>
+      </details>
+      <div class="form">
+        <label class="field"><span>Access key ID</span><input name="accessKeyId" placeholder="AKIA…" spellcheck="false" required></label>
+        <label class="field"><span>Secret access key</span><input name="secretAccessKey" type="password" spellcheck="false" required></label>
+      </div>
+      <p class="muted small" style="margin:0">Stored encrypted in the EKS Lens database. The user can do nothing except assume roles named <code>eks-lens-*</code>, and each of those still requires its External ID.</p>
+      <div id="hubOut"></div>
+    </form>
+    <footer>${cur.source === 'keys' ? '<button class="btn danger" id="hubClear" type="button">Remove saved keys</button>' : ''}<span class="grow"></span><button class="btn primary" id="hubSave" type="button">Check and save</button></footer>`);
+  const form = card.querySelector('#hubForm'); const out = card.querySelector('#hubOut');
+  const done = async (msg) => { S.meta = await api.meta(); closeModal(); toast(msg); refresh(false); };
+  card.querySelector('#hubSave').addEventListener('click', async (e) => {
+    const f = new FormData(form);
+    e.target.disabled = true; out.innerHTML = '<div class="note">Checking the keys with AWS…</div>';
+    try {
+      const r = await api.admin.setHub({ accessKeyId: (f.get('accessKeyId') || '').trim(), secretAccessKey: (f.get('secretAccessKey') || '').trim() });
+      await done(`EKS Lens now signs in as ${r.hub?.arn || 'the new user'}`);
+    } catch (err) { out.innerHTML = `<div class="result bad">${esc(err.message)}</div>`; e.target.disabled = false; }
+  });
+  card.querySelector('#hubClear')?.addEventListener('click', async () => {
+    try { await api.admin.clearHub(); await done('Saved keys removed'); } catch (err) { out.innerHTML = `<div class="result bad">${esc(err.message)}</div>`; }
+  });
+}
+
+const ALL_REGIONS = [
+  ['us-east-1', 'N. Virginia'], ['us-east-2', 'Ohio'], ['us-west-1', 'N. California'], ['us-west-2', 'Oregon'],
+  ['ca-central-1', 'Canada Central'], ['ca-west-1', 'Calgary'], ['mx-central-1', 'Mexico'], ['sa-east-1', 'São Paulo'],
+  ['eu-west-1', 'Ireland'], ['eu-west-2', 'London'], ['eu-west-3', 'Paris'], ['eu-central-1', 'Frankfurt'], ['eu-central-2', 'Zurich'],
+  ['eu-north-1', 'Stockholm'], ['eu-south-1', 'Milan'], ['eu-south-2', 'Spain'],
+  ['ap-south-1', 'Mumbai'], ['ap-south-2', 'Hyderabad'], ['ap-southeast-1', 'Singapore'], ['ap-southeast-2', 'Sydney'], ['ap-southeast-3', 'Jakarta'],
+  ['ap-southeast-4', 'Melbourne'], ['ap-southeast-5', 'Malaysia'], ['ap-southeast-7', 'Thailand'], ['ap-northeast-1', 'Tokyo'], ['ap-northeast-2', 'Seoul'],
+  ['ap-northeast-3', 'Osaka'], ['ap-east-1', 'Hong Kong'], ['me-south-1', 'Bahrain'], ['me-central-1', 'UAE'], ['il-central-1', 'Tel Aviv'], ['af-south-1', 'Cape Town'],
+];
+
+function connectGuideHtml() {
+  const hub = S.meta.hub?.arn;
+  const ext = S.meta.user?.externalId || '';
+  const role = `eks-lens-${ext.slice(5, 13)}`;
+  return `<details class="guide"><summary>Don't have a role yet? Create one in about 3 minutes</summary>
+    <ol>
+      <li><a class="btn sm" href="/api/onboarding/template" download>Download the CloudFormation template</a> It's already filled in with EKS Lens's identity and your External ID.</li>
+      <li>In the AWS account you want to connect: <b>CloudFormation → Create stack → Upload a template file</b>. Enter the cluster names for that region, tick the IAM acknowledgement, create the stack.</li>
+      <li>Copy <code>RoleArn</code> from the stack's <b>Outputs</b> tab and paste it above.</li>
+    </ol>
+    <dl class="kv"><dt>Role trusts</dt><dd>${esc(hub || '–')}</dd><dt>Your External ID</dt><dd>${esc(ext)}</dd><dt>Role name</dt><dd>${esc(role)}</dd></dl>
+    ${S.meta.templateUrl ? `<a class="btn sm" target="_blank" rel="noopener" href="https://console.aws.amazon.com/cloudformation/home#/stacks/quickcreate?templateURL=${encodeURIComponent(S.meta.templateUrl)}&stackName=eks-lens&param_HubRoleArn=${encodeURIComponent(hub || '')}&param_ExternalId=${encodeURIComponent(ext)}&param_RoleName=${encodeURIComponent(role)}">Launch stack in the AWS console</a>` : ''}
+  </details>`;
 }
 
 function accountForm(a) {
   const isNew = !a;
-  a ||= { authType: 'profile', profile: 'agenticai', regions: ['us-east-2'], enabled: true };
-  const regs = new Set(a.regions || []);
-  const card = openModal(`<header><h3>${isNew ? 'Add AWS account' : `Edit ${esc(a.name)}`}</h3><button class="ghost" data-mclose type="button">Close</button></header>
-    <form class="body" id="accForm" autocomplete="off">
-      <div class="form">
-        <label class="field"><span>Display name</span><input name="name" value="${esc(a.name || '')}" placeholder="e.g. agenticai-prod" required></label>
-        <label class="field"><span>AWS account ID <small>(optional)</small></span><input name="accountId" value="${esc(a.accountId || '')}" placeholder="203874373290" inputmode="numeric"></label>
-        <div class="field full"><span>Sign-in method</span><div class="radio-row">
-          <label><input type="radio" name="authType" value="keys" ${a.authType === 'keys' ? 'checked' : ''}> Access key and secret</label>
-          <label><input type="radio" name="authType" value="profile" ${a.authType === 'profile' ? 'checked' : ''}> AWS CLI profile (SSO)</label>
-          <label><input type="radio" name="authType" value="default" ${a.authType === 'default' ? 'checked' : ''}> Default credentials</label>
-        </div></div>
-        <label class="field" data-auth="keys"><span>Access key ID</span><input name="accessKeyId" placeholder="${a.accessKeyId ? `${esc(a.accessKeyId)} (leave blank to keep)` : 'AKIA…'}" spellcheck="false"></label>
-        <label class="field" data-auth="keys"><span>Secret access key</span><input name="secretAccessKey" type="password" placeholder="${a.hasSecret ? '•••••••• (leave blank to keep)' : ''}" spellcheck="false"></label>
-        <label class="field full" data-auth="keys"><span>Session token <small>(only for temporary keys)</small></span><input name="sessionToken" type="password" placeholder="${a.hasSessionToken ? '•••••••• (leave blank to keep)' : 'optional'}" spellcheck="false"></label>
-        <label class="field full" data-auth="profile"><span>Profile name in ~/.aws/config</span><input name="profile" value="${esc(a.profile || '')}" placeholder="agenticai"><small>Run <code>aws sso login --profile &lt;name&gt;</code> on this machine first.</small></label>
-        <label class="field" ><span>Role to assume <small>(optional)</small></span><input name="roleArn" value="${esc(a.roleArn || '')}" placeholder="arn:aws:iam::222222222222:role/eks-lens-spoke"></label>
-        <label class="field"><span>External ID <small>(if the role needs one)</small></span><input name="externalId" value="${esc(a.externalId || '')}" placeholder="eks-lens"></label>
-        <div class="field full"><span>Regions to scan</span>
-          <div class="radio-row">${['all', ...REGIONS].map((r) => `<label><input type="checkbox" name="regions" value="${r}" ${regs.has(r) ? 'checked' : ''}> ${r === 'all' ? 'All enabled regions' : r}</label>`).join('')}</div>
-          <small>"All enabled regions" checks every region (slower first load, needs ec2:DescribeRegions).</small></div>
-        <label class="field full"><span>Only these clusters <small>(optional, comma-separated)</small></span><input name="clusters" value="${esc((a.clusters || []).join(', '))}" placeholder="leave empty to show every cluster"></label>
-        <label class="switch full"><input type="checkbox" name="enabled" ${a.enabled !== false ? 'checked' : ''}> Enabled</label>
+  const types = (S.meta.authTypes || ['role', 'keys']).filter((t) => t === 'role' || t === 'keys');
+  if (a && !types.includes(a.authType)) types.push(a.authType); // editing an older profile/default account
+  a ||= { authType: 'role', regions: ['all'], enabled: true };
+  const regs = new Set(a.regions || ['all']);
+  const allOn = regs.has('all');
+  const hubMissing = !S.meta.hub?.arn;
+  const extOwn = S.meta.user?.externalId || '';
+  const extCustom = a.externalId && a.externalId !== extOwn;
+  const card = openModal(`<header><h3>${isNew ? 'Connect AWS account' : `Edit ${esc(a.name)}`}</h3><button class="ghost" data-mclose type="button">Close</button></header>
+    <form class="body connect" id="accForm" autocomplete="off">
+      <label class="field"><span>Connection name</span><input name="name" value="${esc(a.name || '')}" placeholder="e.g. cd-product-dev" required autofocus></label>
+
+      <div class="field"><span>Connect with</span>
+        <div class="seg seg-full" role="radiogroup">
+          ${types.map((t) => `<label class="${a.authType === t ? 'on' : ''}"><input type="radio" name="authType" value="${t}" ${a.authType === t ? 'checked' : ''}> ${t === 'role' ? 'IAM role' : t === 'keys' ? 'Access key and secret' : esc(AUTH_LABEL[t])}</label>`).join('')}
+        </div>
       </div>
-      <div id="accTest" style="margin-top:12px"></div>
+
+      <div data-auth="role" class="stack-gap">
+        ${hubMissing ? `<div class="note warn">EKS Lens doesn't have its own AWS identity yet, so it can't assume roles. ${S.meta.user?.role === 'admin' ? `<button class="btn sm" data-hub-setup type="button">Set server identity</button>` : 'Ask your EKS Lens admin to set the server identity.'}</div>` : ''}
+        <label class="field"><span>Role ARN</span><input name="roleArn" value="${esc(a.authType === 'role' ? a.roleArn || '' : '')}" placeholder="arn:aws:iam::575108936684:role/eks-lens-…" spellcheck="false"></label>
+        <div class="ext-row"><span class="muted small">External ID</span>
+          <code id="extShow" ${extCustom ? 'hidden' : ''}>${esc(extOwn)}</code>
+          <button class="ghost small" id="extCopy" type="button" ${extCustom ? 'hidden' : ''}>Copy</button>
+          ${!S.meta.hosted ? `<button class="ghost small" id="extEdit" type="button" ${extCustom ? 'hidden' : ''}>Use a different one</button>` : ''}
+          <input name="externalId" id="extInput" value="${esc(extCustom ? a.externalId : '')}" placeholder="e.g. eks-lens" spellcheck="false" ${extCustom ? '' : 'hidden'}>
+        </div>
+        ${connectGuideHtml()}
+      </div>
+
+      <div data-auth="keys" class="stack-gap">
+        <div class="form">
+          <label class="field"><span>Access key ID</span><input name="accessKeyId" placeholder="${a.accessKeyId ? `${esc(a.accessKeyId)} (leave blank to keep)` : 'AKIA…'}" spellcheck="false"></label>
+          <label class="field"><span>Secret access key</span><input name="secretAccessKey" type="password" placeholder="${a.hasSecret ? '•••••••• (leave blank to keep)' : ''}" spellcheck="false"></label>
+        </div>
+        <p class="muted small" style="margin:0">Stored encrypted. The IAM user needs read access to EKS and an EKS access entry on each cluster.</p>
+      </div>
+
+      ${types.includes('profile') || types.includes('default') ? `<label class="field" data-auth="profile"><span>Profile name in ~/.aws/config</span><input name="profile" value="${esc(a.profile || '')}"></label>` : ''}
+
+      <div class="field"><span>Regions to scan</span>
+        <div class="region-box" id="regionBox">
+          <label class="region-all"><input type="checkbox" name="regions" value="all" ${allOn ? 'checked' : ''}> <b>All enabled regions</b> <small>finds every cluster the account can see</small></label>
+          ${ALL_REGIONS.map(([r, n]) => `<label><input type="checkbox" name="regions" value="${r}" ${regs.has(r) ? 'checked' : ''} ${allOn ? 'disabled' : ''}> <code>${r}</code> <small>${n}</small></label>`).join('')}
+        </div>
+      </div>
+
+      <details class="advanced"><summary>Advanced</summary>
+        <div class="form" style="margin-top:10px">
+          <label class="field full"><span>Only these clusters <small>(comma-separated, empty = all)</small></span><input name="clusters" value="${esc((a.clusters || []).join(', '))}"></label>
+          <label class="field" data-auth="keys"><span>Session token <small>(temporary keys only)</small></span><input name="sessionToken" type="password" placeholder="${a.hasSessionToken ? '•••••••• (leave blank to keep)' : 'optional'}" spellcheck="false"></label>
+          <label class="switch full"><input type="checkbox" name="enabled" ${a.enabled !== false ? 'checked' : ''}> Enabled</label>
+        </div>
+      </details>
+
+      <div id="accTest"></div>
     </form>
-    <footer><span class="grow muted small">Secrets stay on the server, encrypted.</span><button class="btn" id="accTestBtn" type="button">Test connection</button><button class="btn primary" id="accSave" type="button">${isNew ? 'Add account' : 'Save changes'}</button></footer>`, { wide: true });
+    <footer><span class="grow muted small">Only you can see this account.</span><button class="btn" id="accTestBtn" type="button">Test connection</button><button class="btn primary" id="accSave" type="button">${isNew ? 'Connect' : 'Save'}</button></footer>`);
   const form = card.querySelector('#accForm');
-  const syncAuth = () => { const t = form.authType.value; card.querySelectorAll('[data-auth]').forEach((el) => { el.hidden = el.dataset.auth !== t; }); };
-  form.addEventListener('change', syncAuth); syncAuth();
-  form.roleArn.addEventListener('change', () => { if (form.roleArn.value.trim() && !form.externalId.value.trim()) form.externalId.value = 'eks-lens'; });
+  const syncAuth = () => {
+    const t = form.querySelector('input[name=authType]:checked')?.value;
+    card.querySelectorAll('[data-auth]').forEach((el) => { el.hidden = !el.dataset.auth.split(' ').includes(t); });
+    card.querySelectorAll('.seg-full label').forEach((l) => l.classList.toggle('on', l.querySelector('input').checked));
+  };
+  form.addEventListener('change', (e) => {
+    syncAuth();
+    if (e.target.name === 'regions' && e.target.value === 'all') {
+      card.querySelectorAll('#regionBox input:not([value=all])').forEach((i) => { i.disabled = e.target.checked; if (e.target.checked) i.checked = false; });
+    }
+  });
+  syncAuth();
+  card.querySelector('#extCopy')?.addEventListener('click', () => navigator.clipboard?.writeText(extOwn).then(() => toast('External ID copied')).catch(() => {}));
+  card.querySelector('#extEdit')?.addEventListener('click', (e) => {
+    e.target.hidden = true; card.querySelector('#extShow').hidden = true; card.querySelector('#extCopy').hidden = true;
+    const i = card.querySelector('#extInput'); i.hidden = false; i.focus();
+  });
   const body = () => {
     const f = new FormData(form);
+    const t = f.get('authType');
+    let regions = f.getAll('regions'); if (regions.includes('all') || !regions.length) regions = ['all'];
     return {
-      id: a.id, name: (f.get('name') || '').trim(), accountId: (f.get('accountId') || '').trim(), authType: f.get('authType'),
+      id: a.id, name: (f.get('name') || '').trim(), authType: t,
       accessKeyId: (f.get('accessKeyId') || '').trim(), secretAccessKey: f.get('secretAccessKey') || '', sessionToken: f.get('sessionToken') || '',
-      profile: (f.get('profile') || '').trim(), roleArn: (f.get('roleArn') || '').trim(), externalId: (f.get('externalId') || '').trim(),
-      regions: f.getAll('regions'), clusters: (f.get('clusters') || '').split(',').map((x) => x.trim()).filter(Boolean), enabled: !!f.get('enabled'),
+      profile: (f.get('profile') || '').trim(), roleArn: t === 'role' ? (f.get('roleArn') || '').trim() : (t === 'keys' ? '' : a.roleArn || ''),
+      externalId: t === 'role' ? (f.get('externalId') || '').trim() : (a.externalId || ''),
+      regions, clusters: (f.get('clusters') || '').split(',').map((x) => x.trim()).filter(Boolean), enabled: !!f.get('enabled'),
     };
   };
+  const out = card.querySelector('#accTest');
   card.querySelector('#accTestBtn').addEventListener('click', async (e) => {
-    const out = card.querySelector('#accTest'); e.target.disabled = true; out.innerHTML = '<div class="note">Signing in and looking for clusters…</div>';
+    e.target.disabled = true; out.innerHTML = '<div class="note">Signing in and scanning regions for clusters…</div>';
     try {
       const r = await api.accounts.test(body());
-      out.innerHTML = `<div class="result">Signed in as ${esc(r.identity.arn)} (account ${esc(r.identity.account)})</div>
-        ${r.clusterError ? `<div class="result bad">EKS: ${esc(r.clusterError)}</div>` : `<div class="result">${r.clusters.length ? `Found ${r.clusters.length} cluster(s): ${r.clusters.map((c) => `${esc(c.name)} (${esc(c.region)})`).join(', ')}` : `No EKS clusters in ${esc((r.regionsScanned || []).length > 4 ? `${r.regionsScanned.length} regions` : (r.regionsScanned || []).join(', '))}`}</div>`}`;
-      if (!form.accountId.value) form.accountId.value = r.identity.account;
+      const rows = r.clusters.map((c) => `<div class="result ${c.k8sAccess === 'ok' ? '' : 'bad'}">${esc(c.name)} <span class="muted">(${esc(c.region)})</span>: ${c.k8sAccess === 'ok' ? 'access OK' : esc(c.k8sAccess === 'no access entry' ? 'visible, but no access inside the cluster. Add an EKS access entry for this identity.' : c.k8sAccess)}</div>`).join('');
+      out.innerHTML = `<div class="result">Signed in to account ${esc(r.identity.account)} as ${esc(r.identity.arn.split('/').slice(-2).join('/'))}</div>
+        ${r.clusterError ? `<div class="result bad">${esc(r.clusterError)}</div>` : (rows || `<div class="result bad">No EKS clusters found in ${esc((r.regionsScanned || []).length > 4 ? `${r.regionsScanned.length} regions` : (r.regionsScanned || []).join(', '))}.</div>`)}`;
+      if (!form.name.value) form.name.value = `aws-${r.identity.account}`;
     } catch (err) { out.innerHTML = `<div class="result bad">${esc(err.message)}</div>`; }
     e.target.disabled = false;
   });
   card.querySelector('#accSave').addEventListener('click', async (e) => {
+    const b = body();
+    if (!b.name) { out.innerHTML = '<div class="result bad">Give the connection a name.</div>'; form.name.focus(); return; }
     e.target.disabled = true;
     try {
-      const b = body();
       if (isNew) await api.accounts.create(b); else await api.accounts.update(a.id, b);
-      closeModal(); toast(isNew ? `Added ${b.name}. Looking for clusters…` : `Saved ${b.name}`);
+      closeModal(); toast(isNew ? `Connected ${b.name}. Looking for clusters…` : `Saved ${b.name}`);
       S.clusters = await api.clusters(true); renderTree(); await refresh(false);
-    } catch (err) { card.querySelector('#accTest').innerHTML = `<div class="result bad">${esc(err.message)}</div>`; }
+    } catch (err) { out.innerHTML = `<div class="result bad">${esc(err.message)}</div>`; }
     e.target.disabled = false;
+  });
+}
+
+// ================================================================== Users (admins)
+function renderUsers() {
+  const rows = S.users || [];
+  const pending = rows.filter((u) => u.status === 'pending').length;
+  return `<div class="page-h"><div><h2>Users</h2><div class="muted small">Each user has a private workspace. ${pending ? `<b>${pending} waiting for approval.</b>` : ''}</div></div>
+      <button class="btn primary" id="userNew" type="button">+ Add user</button></div>
+    <div class="tbl-wrap"><table><thead><tr><th>User</th><th>Role</th><th>Status</th><th>Created</th><th>Last sign-in</th><th class="num">Actions</th></tr></thead><tbody>
+    ${rows.map((u) => `<tr>
+      <td><span class="name">${esc(u.name || '')}</span><div class="name-sub">${esc(u.email)}</div></td>
+      <td><span class="chip">${esc(u.role)}</span></td>
+      <td><span class="pill ${u.status === 'active' ? 'ok' : u.status === 'pending' ? 'warn' : 'done'}">${esc(u.status)}</span></td>
+      <td class="small">${esc(fmtDate(u.createdAt))}</td><td class="small">${u.lastLoginAt ? esc(fmtDate(u.lastLoginAt)) : 'never'}</td>
+      <td><div class="acts">
+        ${u.status === 'pending' ? `<button class="btn sm primary" data-user-set="${esc(u.id)}|status|active" type="button">Approve</button>` : ''}
+        ${u.status === 'active' && u.id !== S.meta.user?.id ? `<button class="btn sm danger" data-user-set="${esc(u.id)}|status|disabled" type="button">Disable</button>` : ''}
+        ${u.status === 'disabled' ? `<button class="btn sm" data-user-set="${esc(u.id)}|status|active" type="button">Enable</button>` : ''}
+        ${u.id !== S.meta.user?.id ? `<button class="btn sm" data-user-set="${esc(u.id)}|role|${u.role === 'admin' ? 'member' : 'admin'}" type="button">${u.role === 'admin' ? 'Make member' : 'Make admin'}</button>` : ''}
+        <button class="btn sm" data-user-pw="${esc(u.id)}" type="button">Reset password</button>
+      </div></td></tr>`).join('') || '<tr><td colspan="6" class="empty">No users.</td></tr>'}
+    </tbody></table></div>
+    <p class="muted small">Sign-up mode is set on the server with <code>SIGNUP_MODE</code>: <b>approval</b> (default, new users wait for you), <b>open</b>, or <b>closed</b> (only admins add users). Admins cannot see other users' AWS accounts.</p>`;
+}
+function userCreateModal() {
+  const card = openModal(`<header><h3>Add user</h3><button class="ghost" data-mclose type="button">Close</button></header>
+    <div class="body"><div class="form">
+      <label class="field"><span>Name</span><input id="nuName" autofocus></label>
+      <label class="field"><span>Email</span><input id="nuEmail" type="email"></label>
+      <label class="field"><span>Temporary password <small>(10+ characters)</small></span><input id="nuPw" type="text" value="${esc(Math.random().toString(36).slice(2, 8) + '-' + Math.random().toString(36).slice(2, 8))}"></label>
+      <label class="field"><span>Role</span><select id="nuRole"><option value="member">Member</option><option value="admin">Admin</option></select></label>
+    </div><div class="note" style="margin-top:12px">Send the email and temporary password to the user. They can change it from the menu at the bottom left.</div><div id="nuOut" style="margin-top:10px"></div></div>
+    <footer><span class="grow"></span><button class="btn primary" id="nuOk" type="button">Add user</button></footer>`);
+  card.querySelector('#nuOk').addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    try {
+      await api.admin.create({ name: card.querySelector('#nuName').value.trim(), email: card.querySelector('#nuEmail').value.trim(), password: card.querySelector('#nuPw').value, role: card.querySelector('#nuRole').value });
+      closeModal(); toast('User added'); refresh(false);
+    } catch (err) { card.querySelector('#nuOut').innerHTML = `<div class="result bad">${esc(err.message)}</div>`; e.target.disabled = false; }
+  });
+}
+function passwordModal(userId) {
+  const self = !userId;
+  const card = openModal(`<header><h3>${self ? 'Change your password' : 'Reset password'}</h3><button class="ghost" data-mclose type="button">Close</button></header>
+    <div class="body"><div class="form">
+      ${self ? '<label class="field full"><span>Current password</span><input id="pwCur" type="password" autocomplete="current-password" autofocus></label>' : ''}
+      <label class="field full"><span>${self ? 'New password' : 'New temporary password'} <small>(10+ characters)</small></span><input id="pwNew" type="${self ? 'password' : 'text'}" autocomplete="new-password"></label>
+    </div><div id="pwOut" style="margin-top:10px"></div></div>
+    <footer><span class="grow muted small">${self ? 'You will be signed out everywhere.' : 'The user is signed out everywhere.'}</span><button class="btn primary" id="pwOk" type="button">Save</button></footer>`);
+  card.querySelector('#pwOk').addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    try {
+      if (self) { await api.changePassword(card.querySelector('#pwCur').value, card.querySelector('#pwNew').value); location.replace('/login'); }
+      else { await api.admin.resetPassword(userId, card.querySelector('#pwNew').value); closeModal(); toast('Password reset'); }
+    } catch (err) { card.querySelector('#pwOut').innerHTML = `<div class="result bad">${esc(err.message)}</div>`; e.target.disabled = false; }
+  });
+}
+function userMenu() {
+  const u = S.meta.user || {};
+  const card = openModal(`<header><h3>${esc(u.name || u.email || 'Account')}</h3><button class="ghost" data-mclose type="button">Close</button></header>
+    <div class="body">
+      <dl class="kv"><dt>Email</dt><dd>${esc(u.email || '')}</dd><dt>Role</dt><dd>${esc(u.role || '')}</dd><dt>Your External ID</dt><dd>${esc(u.externalId || '')}</dd><dt>EKS Lens identity</dt><dd>${esc(S.meta.hub?.arn || '–')}</dd></dl>
+      <div class="acts" style="justify-content:flex-start;flex-wrap:wrap">
+        <button class="btn" id="umPw" type="button">Change password</button>
+        <button class="btn" id="umExt" type="button">New External ID</button>
+        <button class="btn danger" id="umOut" type="button">Sign out</button>
+      </div>
+      <p class="muted small">A new External ID makes every role you created with the old one stop working until you update those roles.</p>
+    </div>`);
+  card.querySelector('#umPw').addEventListener('click', () => passwordModal());
+  card.querySelector('#umOut').addEventListener('click', async () => { await api.logout(); location.replace('/login'); });
+  card.querySelector('#umExt').addEventListener('click', async () => {
+    const ok = await confirmModal({ title: 'Create a new External ID?', body: 'Roles you already created trust your current External ID. Those accounts stop working until you update each role (re-run the CloudFormation stack with the new ID).', confirm: 'Create new ID', danger: true });
+    if (!ok) return;
+    try { const r = await api.rotateExternalId(); S.meta.user.externalId = r.externalId; toast('New External ID created'); } catch (err) { toast(err.message, true); }
   });
 }
 
 // ================================================================== Activity
 function renderActivity() {
   const rows = S.audit || [];
-  return `<div class="tbl-wrap"><table><thead><tr><th>When</th><th>User</th><th>Event</th><th>Cluster</th><th>Details</th></tr></thead><tbody>
+  return `${S.meta.user?.role === 'admin' ? `<div class="viewbar"><label class="switch"><input type="checkbox" id="auditAll" ${S.auditAll ? 'checked' : ''}> Show all users</label></div>` : ''}<div class="tbl-wrap"><table><thead><tr><th>When</th><th>User</th><th>Event</th><th>Cluster</th><th>Details</th></tr></thead><tbody>
     ${rows.map((r) => { let d = {}; try { d = JSON.parse(r.detail || '{}'); } catch {} const det = Object.entries(d).filter(([, v]) => v != null && v !== '').map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(' · ');
       return `<tr><td class="num" style="text-align:left">${esc(fmtDate(r.ts))}</td><td class="mono small">${esc(r.user_name || '–')}</td><td><span class="chip">${esc(r.event)}</span></td><td class="mono small">${esc((r.cluster_id || '').split('/').pop())}</td><td class="mono small" style="word-break:break-all">${esc(det)}</td></tr>`; }).join('')
       || `<tr><td colspan="5" class="empty">${S.meta.static ? 'The activity log is kept by the server; run the app to see it.' : 'Nothing recorded yet.'}</td></tr>`}
@@ -957,6 +1162,15 @@ function handleManageClick(t, e) {
   const d = t.dataset;
   if (t.id === 'accountsBtn') { select('accounts'); return true; }
   if (t.id === 'activityBtn') { select('activity'); return true; }
+  if (t.id === 'usersBtn') { select('users'); return true; }
+  if (t.id === 'whoami') { userMenu(); return true; }
+  if (t.id === 'userNew') { userCreateModal(); return true; }
+  if (d.userPw) { passwordModal(d.userPw); return true; }
+  if (d.userSet) {
+    const [id, field, value] = d.userSet.split('|');
+    api.admin.update(id, { [field]: value }).then(() => { toast('User updated'); refresh(false); }).catch((e2) => toast(e2.message, true));
+    return true;
+  }
   if (d.mclose !== undefined) { closeModal(); return true; }
   if (t.id === 'createBtn') { const m = $('#createMenu'); m.hidden = !m.hidden; return true; }
   if (d.create) {
@@ -966,6 +1180,7 @@ function handleManageClick(t, e) {
     return true;
   }
   if (d.accNew !== undefined) { accountForm(null); return true; }
+  if (d.hubSetup !== undefined) { closeModal(); hubForm(); return true; }
   if (d.accEdit) { accountForm(S.accounts.find((a) => a.id === d.accEdit)); return true; }
   if (d.accDel) {
     const a = S.accounts.find((x) => x.id === d.accDel);
@@ -994,6 +1209,7 @@ document.addEventListener('click', (e) => { if (!e.target.closest('.menu')) $('#
 document.addEventListener('change', (e) => {
   if (e.target.id === 'cfgNs') { S.f.ns = e.target.value; rerenderBody(); }
   if (e.target.id === 'smRegion') { S.smRegion = e.target.value; rerenderBody(); }
+  if (e.target.id === 'auditAll') { S.auditAll = e.target.checked; refresh(false); }
 });
 
 // ------------------------------------------------------------------ events

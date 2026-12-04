@@ -1,16 +1,33 @@
-// Account registry: accounts from config/accounts.yaml (read-only in the UI) plus accounts
-// added in the UI (stored in the database, secrets encrypted). Secrets never leave the server.
+// AWS accounts, per user. Every account row belongs to one user (owner_id) and is only ever
+// returned for that user. Secrets never leave the server.
+//
+// Sign-in methods
+//   role     Recommended. EKS Lens' own identity (the hub: Pod Identity / instance role when hosted,
+//            your local default credentials when run on a laptop) assumes a role in the user's
+//            account, with the user's own External ID. No keys are stored.
+//   keys     An IAM user's access key + secret, stored encrypted.
+//   profile  A local AWS CLI profile (laptop use only, hidden in hosted mode).
+//   default  The server's default credentials directly (laptop use only, hidden in hosted mode).
 import crypto from 'node:crypto';
 import { db } from './db.js';
 import { encrypt, decrypt } from './crypto.js';
 
+export const isHosted = () => (process.env.DEPLOYMENT_MODE || 'local') === 'hosted';
+// The Connect form offers IAM role and access keys. AWS CLI profiles / server default credentials
+// are only for laptop testing and must be switched on with ALLOW_LOCAL_CREDENTIALS=true.
+export const allowedAuthTypes = () => (process.env.ALLOW_LOCAL_CREDENTIALS === 'true' ? ['role', 'keys', 'profile', 'default'] : ['role', 'keys']);
+
+// accounts.yaml (optional, read-only in the UI) - visible to admins only
 let fileAccounts = [];
 export function setFileAccounts(list) {
-  fileAccounts = list.map((a) => ({ ...a, id: `file:${a.name}`, source: 'file', authType: a.profile ? 'profile' : 'default', enabled: true }));
+  fileAccounts = list.map((a) => ({
+    ...a, id: `file:${a.name}`, source: 'file', ownerId: null,
+    authType: a.profile ? 'profile' : a.roleArn ? 'role' : 'default', enabled: true,
+  }));
 }
 
 const fromRow = (r) => ({
-  id: r.id, source: 'db', name: r.name, accountId: r.account_id || '', authType: r.auth_type,
+  id: r.id, source: 'db', ownerId: r.owner_id, name: r.name, accountId: r.account_id || '', authType: r.auth_type,
   profile: r.profile || undefined, accessKeyId: r.access_key_id || undefined,
   secretAccessKey: r.secret_enc ? decrypt(r.secret_enc) : undefined,
   sessionToken: r.session_token_enc ? decrypt(r.session_token_enc) : undefined,
@@ -19,11 +36,21 @@ const fromRow = (r) => ({
   enabled: !!Number(r.enabled), createdAt: r.created_at, updatedAt: r.updated_at,
 });
 
-export async function listAccounts({ includeDisabled = false } = {}) {
-  const rows = (await db.all('SELECT * FROM accounts ORDER BY name')).map(fromRow);
+/** Accounts visible to one user. user = { id, role } */
+export async function listAccounts(user, { includeDisabled = false } = {}) {
+  if (!user) return [];
+  const rows = (await db.all('SELECT * FROM aws_accounts WHERE owner_id = $1 ORDER BY name', [user.id])).map(fromRow);
   const names = new Set(rows.map((r) => r.name));
-  const all = [...fileAccounts.filter((a) => !names.has(a.name)), ...rows];
+  const files = user.role === 'admin' ? fileAccounts.filter((a) => !names.has(a.name)) : [];
+  const all = [...files, ...rows];
   return includeDisabled ? all : all.filter((a) => a.enabled);
+}
+
+/** Every enabled account of every active user (used to share cluster fetches). */
+export async function getAccountById(id) {
+  if (id?.startsWith('file:')) return fileAccounts.find((a) => a.id === id) || null;
+  const r = (await db.all('SELECT * FROM aws_accounts WHERE id = $1', [id]))[0];
+  return r ? fromRow(r) : null;
 }
 
 /** Safe view for the browser: no secret material. */
@@ -40,45 +67,61 @@ export function publicAccount(a) {
 export function validateInput(b) {
   const errs = [];
   if (!b.name || !/^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,62}$/.test(b.name)) errs.push('Name: letters, numbers, space . _ - (max 63).');
-  if (!['keys', 'profile', 'default'].includes(b.authType)) errs.push('Sign-in method must be keys, profile or default.');
+  if (!allowedAuthTypes().includes(b.authType)) errs.push(`Sign-in method must be one of: ${allowedAuthTypes().join(', ')}.`);
   if (b.authType === 'profile' && !b.profile) errs.push('Profile name is required.');
+  if (b.authType === 'role' && !b.roleArn) errs.push('Role ARN is required.');
   if (b.accountId && !/^\d{12}$/.test(b.accountId)) errs.push('AWS account ID must be 12 digits.');
   if (b.roleArn && !/^arn:aws[\w-]*:iam::\d{12}:role\/.+/.test(b.roleArn)) errs.push('Role ARN looks wrong (arn:aws:iam::123456789012:role/Name).');
   if (!Array.isArray(b.regions) || !b.regions.length) errs.push('Pick at least one region, or "all".');
   return errs;
 }
 
-export async function saveAccount(b, existingId) {
+/**
+ * External ID actually used. For "role" accounts in hosted mode it is always the owner's own
+ * External ID, so nobody can point EKS Lens at a role that trusts someone else's ID
+ * (the "confused deputy" problem). On a laptop a custom one is allowed (e.g. "eks-lens").
+ */
+function effectiveExternalId(b, owner) {
+  if (b.authType === 'role' && isHosted()) return owner.externalId;
+  const v = String(b.externalId || '').trim();
+  if (b.authType === 'role') return v || owner.externalId;
+  return v || null;
+}
+
+export async function saveAccount(owner, b, existingId) {
   const now = new Date().toISOString();
-  const prev = existingId ? (await db.all('SELECT * FROM accounts WHERE id = $1', [existingId]))[0] : null;
-  // Blank secret on edit = keep the stored one.
-  const secretEnc = b.authType === 'keys' ? (b.secretAccessKey ? encrypt(b.secretAccessKey) : prev?.secret_enc) : null;
-  const tokenEnc = b.authType === 'keys' ? (b.sessionToken ? encrypt(b.sessionToken) : b.clearSessionToken ? null : prev?.session_token_enc) : null;
-  const accessKeyId = b.authType === 'keys' ? (b.accessKeyId || prev?.access_key_id) : null;
-  if (b.authType === 'keys' && (!accessKeyId || !secretEnc)) throw Object.assign(new Error('Access key ID and secret access key are required.'), { status: 400 });
+  const prev = existingId ? (await db.all('SELECT * FROM aws_accounts WHERE id = $1 AND owner_id = $2', [existingId, owner.id]))[0] : null;
+  if (existingId && !prev) throw Object.assign(new Error('Account not found.'), { status: 404 });
+  const keys = b.authType === 'keys';
+  const secretEnc = keys ? (b.secretAccessKey ? encrypt(b.secretAccessKey) : prev?.secret_enc) : null;
+  const tokenEnc = keys ? (b.sessionToken ? encrypt(b.sessionToken) : b.clearSessionToken ? null : prev?.session_token_enc) : null;
+  const accessKeyId = keys ? (b.accessKeyId || prev?.access_key_id) : null;
+  if (keys && (!accessKeyId || !secretEnc)) throw Object.assign(new Error('Access key ID and secret access key are required.'), { status: 400 });
   const id = existingId || crypto.randomUUID();
-  const vals = [id, b.name.trim(), b.accountId || null, b.authType, b.authType === 'profile' ? b.profile : null, accessKeyId, secretEnc, tokenEnc,
-    b.roleArn || null, b.externalId || null, JSON.stringify(b.regions), b.clusters?.length ? JSON.stringify(b.clusters) : null, b.enabled === false ? 0 : 1, prev?.created_at || now, now];
-  await db.run(`INSERT INTO accounts (id, name, account_id, auth_type, profile, access_key_id, secret_enc, session_token_enc, role_arn, external_id, regions, clusters, enabled, created_at, updated_at)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+  const vals = [id, owner.id, b.name.trim(), b.accountId || (b.roleArn ? b.roleArn.split(':')[4] : null), b.authType, b.authType === 'profile' ? b.profile : null,
+    accessKeyId, secretEnc, tokenEnc, b.roleArn || null, effectiveExternalId(b, owner),
+    JSON.stringify(b.regions), b.clusters?.length ? JSON.stringify(b.clusters) : null, b.enabled === false ? 0 : 1, prev?.created_at || now, now];
+  await db.run(`INSERT INTO aws_accounts (id, owner_id, name, account_id, auth_type, profile, access_key_id, secret_enc, session_token_enc, role_arn, external_id, regions, clusters, enabled, created_at, updated_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
     ON CONFLICT (id) DO UPDATE SET name=excluded.name, account_id=excluded.account_id, auth_type=excluded.auth_type, profile=excluded.profile,
       access_key_id=excluded.access_key_id, secret_enc=excluded.secret_enc, session_token_enc=excluded.session_token_enc, role_arn=excluded.role_arn,
       external_id=excluded.external_id, regions=excluded.regions, clusters=excluded.clusters, enabled=excluded.enabled, updated_at=excluded.updated_at`, vals);
   return id;
 }
 
-export async function deleteAccount(id) {
-  await db.run('DELETE FROM accounts WHERE id = $1', [id]);
+export async function deleteAccount(owner, id) {
+  await db.run('DELETE FROM aws_accounts WHERE id = $1 AND owner_id = $2', [id, owner.id]);
 }
 
 /** Turn a not-yet-saved form into an account object (for "Test connection"). */
-export async function draftAccount(b, existingId) {
+export async function draftAccount(owner, b, existingId) {
   let prev = null;
-  if (existingId) prev = (await listAccounts({ includeDisabled: true })).find((a) => a.id === existingId);
+  if (existingId) prev = (await listAccounts(owner, { includeDisabled: true })).find((a) => a.id === existingId);
   return {
-    id: existingId || 'draft', source: 'draft', name: b.name || 'draft', accountId: b.accountId || '', authType: b.authType,
+    id: existingId || `draft:${owner.id}`, source: 'draft', ownerId: owner.id, name: b.name || 'draft', accountId: b.accountId || '', authType: b.authType,
     profile: b.profile, accessKeyId: b.accessKeyId || prev?.accessKeyId, secretAccessKey: b.secretAccessKey || prev?.secretAccessKey,
     sessionToken: b.sessionToken || (b.clearSessionToken ? undefined : prev?.sessionToken),
-    roleArn: b.roleArn || '', externalId: b.externalId?.trim() || undefined, regions: b.regions?.length ? b.regions : ['us-east-1'], clusters: b.clusters?.length ? b.clusters : null,
+    roleArn: b.roleArn || '', externalId: effectiveExternalId(b, owner) || undefined,
+    regions: b.regions?.length ? b.regions : ['us-east-1'], clusters: b.clusters?.length ? b.clusters : null,
   };
 }

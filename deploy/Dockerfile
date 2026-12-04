@@ -1,4 +1,4 @@
-# Build from the repo root:  docker build -f deploy/Dockerfile -t eks-lens:0.2.0 .
+# Build from the repo root:  docker build -f deploy/Dockerfile -t eks-lens:0.3.0 .
 FROM node:22-alpine
 ARG KUBECTL_VERSION=v1.31.2
 ARG TARGETARCH
@@ -13,9 +13,10 @@ COPY server ./server
 COPY public ./public
 COPY config/accounts.example.yaml ./config/accounts.example.yaml
 COPY docs ./docs
+COPY deploy/cloudformation ./deploy/cloudformation
 RUN mkdir -p /app/data && chown node:node /app/data
 USER node
-ENV NODE_ENV=production PORT=8080 HOST=0.0.0.0
+ENV NODE_ENV=production PORT=8080 HOST=0.0.0.0 DEPLOYMENT_MODE=hosted
 EXPOSE 8080
 HEALTHCHECK CMD wget -qO- http://127.0.0.1:8080/healthz || exit 1
 CMD ["node", "server/index.js"]

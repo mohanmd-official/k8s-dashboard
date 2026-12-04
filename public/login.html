@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sign in · EKS Lens</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@500;600;700&display=swap">
+<style>
+  :root {
+    --bg: #f3f6fb; --panel: #ffffff; --line: #dbe4f0; --line-2: #c3d1e3; --fg: #0b1526; --muted: #55657d;
+    --accent: #1683d8; --accent-fill: #33a0ee; --err: #cc3333; --ok: #128457;
+    --navy: #061a44; --navy-2: #0a2a6b;
+    --font-ui: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --font-head: "Poppins", "Inter", system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg: #060a11; --panel: #0b1322; --line: #18263d; --line-2: #233656; --fg: #e3ecf8; --muted: #8b9cb6; --accent: #33a0ee; --err: #f07070; --ok: #3fc48a; color-scheme: dark; }
+  }
+  :root[data-theme="dark"] { --bg: #060a11; --panel: #0b1322; --line: #18263d; --line-2: #233656; --fg: #e3ecf8; --muted: #8b9cb6; --accent: #33a0ee; --err: #f07070; --ok: #3fc48a; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--fg); font: 15px/1.5 var(--font-ui); display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .brand-side { background: radial-gradient(120% 90% at 20% 10%, var(--navy-2) 0%, var(--navy) 55%, #030a1d 100%); color: #dbe7f7; padding: 48px max(32px, env(safe-area-inset-left, 0px)); display: flex; flex-direction: column; justify-content: space-between; }
+  .brand { display: flex; gap: 12px; align-items: center; color: var(--accent-fill); }
+  .brand b { display: block; font: 600 24px/1.1 var(--font-head); color: #fff; }
+  .brand span { display: block; font: 500 11px/1.4 var(--font-head); letter-spacing: .22em; text-transform: uppercase; color: #fff; margin-top: 4px; }
+  .brand span em { font-style: normal; color: var(--accent-fill); }
+  .pitch h1 { font: 600 34px/1.15 var(--font-head); color: #fff; margin: 0 0 14px; max-width: 16ch; text-wrap: balance; }
+  .pitch p { max-width: 46ch; color: #a9bcdb; margin: 0 0 22px; }
+  .pitch ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; color: #cfdcf0; font-size: 14px; }
+  .pitch li { display: flex; gap: 10px; align-items: baseline; }
+  .pitch li::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent-fill); transform: translateY(-2px); }
+  .foot { font-size: 12px; color: #7f95bb; }
+  .form-side { display: grid; place-items: center; padding: 32px max(16px, env(safe-area-inset-right, 0px)) 32px max(16px, env(safe-area-inset-left, 0px)); }
+  .card { width: min(400px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 28px; box-shadow: 0 18px 50px rgb(6 26 68 / .08); }
+  .card h2 { font: 600 22px var(--font-head); margin: 0 0 4px; }
+  .card .sub { color: var(--muted); margin: 0 0 20px; font-size: 14px; }
+  .tabs { display: grid; grid-template-columns: 1fr 1fr; border: 1px solid var(--line-2); border-radius: 8px; overflow: hidden; margin-bottom: 18px; }
+  .tabs button { border: 0; background: none; padding: 8px; cursor: pointer; color: var(--muted); font: inherit; }
+  .tabs button.on { background: var(--accent-fill); color: #fff; font-weight: 600; }
+  label { display: grid; gap: 6px; margin-bottom: 14px; font-size: 13px; font-weight: 600; color: var(--muted); }
+  input { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line-2); border-radius: 8px; padding: 10px 12px; width: 100%; }
+  input:focus { outline: 2px solid color-mix(in srgb, var(--accent-fill) 55%, transparent); border-color: var(--accent-fill); }
+  .btn { width: 100%; padding: 11px; border: 0; border-radius: 8px; background: var(--accent-fill); color: #fff; font: 600 15px var(--font-ui); cursor: pointer; margin-top: 4px; }
+  .btn:hover { filter: brightness(1.06); }
+  .btn:disabled { opacity: .6; cursor: wait; }
+  .msg { font-size: 13.5px; border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; }
+  .msg.err { background: color-mix(in srgb, var(--err) 10%, transparent); color: var(--err); border: 1px solid color-mix(in srgb, var(--err) 35%, transparent); }
+  .msg.ok { background: color-mix(in srgb, var(--ok) 10%, transparent); color: var(--ok); border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent); }
+  .msg.info { background: color-mix(in srgb, var(--accent-fill) 10%, transparent); color: var(--fg); border: 1px solid color-mix(in srgb, var(--accent-fill) 35%, transparent); }
+  .hint { font-size: 12.5px; color: var(--muted); margin-top: 14px; text-align: center; }
+  :focus-visible { outline: 2px solid var(--accent-fill); outline-offset: 2px; }
+  @media (max-width: 860px) {
+    body { grid-template-columns: minmax(0, 1fr); }
+    .brand-side { padding-block: 24px; gap: 18px; }
+    .pitch h1 { font-size: 24px; } .pitch ul, .foot { display: none; }
+  }
+</style>
+</head>
+<body>
+  <aside class="brand-side">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" width="34" height="34" aria-hidden="true"><path d="M16 2 28.1 9v14L16 30 3.9 23V9Z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="16" cy="16" r="5.2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 4.5v6.3M16 21.2v6.3M5.9 10l5.5 3.2M20.6 18.8l5.5 3.2M5.9 22l5.5-3.2M20.6 13.2l5.5-3.2" stroke="currentColor" stroke-width="1.6"/></svg>
+      <div><b>EKS Lens</b><span>Cloud <em>Destinations</em></span></div>
+    </div>
+    <div class="pitch">
+      <h1>Every EKS cluster, in one place.</h1>
+      <p>Namespaces, workloads, cost split, live logs and pod shells across all your AWS accounts, with nothing to install on your laptop.</p>
+      <ul>
+        <li>Your own private workspace of accounts and clusters</li>
+        <li>Connect an account with an IAM role, no keys to share</li>
+        <li>Cost per namespace from live AWS prices</li>
+      </ul>
+    </div>
+    <div class="foot">Every sign-in, secret view and change is recorded in your activity log.</div>
+  </aside>
+
+  <main class="form-side">
+    <div class="card">
+      <h2 id="title">Sign in</h2>
+      <p class="sub" id="sub">Welcome back. Use your EKS Lens account.</p>
+      <div class="tabs" id="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="login" class="on">Sign in</button>
+        <button type="button" role="tab" data-tab="signup">Create account</button>
+      </div>
+      <div id="msg" class="msg" hidden></div>
+      <form id="form" autocomplete="on" novalidate>
+        <label id="nameRow" hidden>Your name<input id="name" name="name" autocomplete="name" placeholder="Mohan M"></label>
+        <label>Work email<input id="email" name="email" type="email" autocomplete="username" required placeholder="you@clouddestinations.com"></label>
+        <label>Password<input id="password" name="password" type="password" autocomplete="current-password" required minlength="10"></label>
+        <button class="btn" id="submit" type="submit">Sign in</button>
+      </form>
+      <p class="hint" id="hint"></p>
+    </div>
+  </main>
+
+<script type="module">
+  const $ = (s) => document.querySelector(s);
+  let mode = 'login'; let state = {};
+  try { const t = localStorage.getItem('eksl.theme'); if (t) document.documentElement.dataset.theme = JSON.parse(t); } catch {}
+
+  function show(kind, text) { const m = $('#msg'); m.className = `msg ${kind}`; m.textContent = text; m.hidden = !text; }
+  function setMode(m) {
+    mode = m;
+    document.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('on', b.dataset.tab === m));
+    const signup = m === 'signup';
+    $('#nameRow').hidden = !signup;
+    $('#password').autocomplete = signup ? 'new-password' : 'current-password';
+    $('#title').textContent = signup ? (state.firstRun ? 'Set up EKS Lens' : 'Create your account') : 'Sign in';
+    $('#sub').textContent = signup
+      ? (state.firstRun ? 'You are the first user, so this account becomes the administrator.' : 'Each account gets its own private workspace.')
+      : 'Welcome back. Use your EKS Lens account.';
+    $('#submit').textContent = signup ? (state.firstRun ? 'Create admin account' : 'Create account') : 'Sign in';
+    $('#hint').textContent = signup
+      ? (state.signupMode === 'approval' && !state.firstRun ? 'An administrator approves new accounts before first sign-in.' : 'Use at least 10 characters for the password.')
+      : '';
+    show('', '');
+  }
+
+  document.querySelectorAll('[data-tab]').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.tab)));
+  $('#form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const body = { email: $('#email').value.trim(), password: $('#password').value, name: $('#name').value.trim() };
+    if (!body.email || !body.password) return show('err', 'Enter your email and password.');
+    $('#submit').disabled = true;
+    try {
+      const r = await fetch(`/api/auth/${mode}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `Sign-in failed (${r.status}).`);
+      if (j.pending) { setMode('login'); show('ok', j.message); return; }
+      const next = new URLSearchParams(location.search).get('next');
+      location.replace(next && next.startsWith('/') && !next.startsWith('//') ? next : '/');
+    } catch (err) { show('err', err.message); }
+    finally { $('#submit').disabled = false; }
+  });
+
+  (async () => {
+    try {
+      state = await (await fetch('/api/auth/state')).json();
+      if (state.user) return location.replace('/');
+      if (state.firstRun) { $('#tabs').hidden = true; setMode('signup'); show('info', 'No accounts exist yet. Create the administrator account to get started.'); }
+      else if (state.signupMode === 'closed') { $('#tabs').hidden = true; setMode('login'); $('#hint').textContent = 'New accounts are created by an administrator.'; }
+      else setMode(new URLSearchParams(location.search).get('mode') === 'signup' ? 'signup' : 'login');
+    } catch { show('err', 'Cannot reach the EKS Lens server.'); }
+  })();
+</script>
+</body>
+</html>
