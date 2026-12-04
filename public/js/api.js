@@ -186,6 +186,8 @@ export function toYaml(v, ind = '') {
 
 // ------------------------------------------------------------------ v0.3: session, profile, admin
 export const logout = () => (staticMode ? Promise.resolve() : send('POST', '/api/auth/logout'));
+export const prefs = () => (staticMode ? Promise.resolve(JSON.parse(localStorage.getItem('eksl-prefs') || '{}')) : send('GET', '/api/me/prefs'));
+export const savePrefs = (p) => (staticMode ? (localStorage.setItem('eksl-prefs', JSON.stringify(p)), Promise.resolve(p)) : send('PUT', '/api/me/prefs', p));
 export const changePassword = (current, next) => (staticMode ? notInPreview() : send('POST', '/api/me/password', { current, next }));
 export const rotateExternalId = () => (staticMode ? notInPreview() : send('POST', '/api/me/external-id'));
 export const admin = {

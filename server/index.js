@@ -236,6 +236,25 @@ app.get('/api/meta', wrap(async (req, res) => {
     costModel: cfg.settings.costModel, db: db.dialect, kinds: Object.fromEntries(Object.entries(KINDS).filter(([, v]) => !v.hidden).map(([k, v]) => [k, v.label])),
   });
 }));
+// Sidebar layout per user: collapsed accounts/groups and hidden clusters. Stored server-side so it
+// follows the user to any browser, and so the fleet view can skip hidden clusters.
+const PREFS_MAX = 20_000;
+const prefsKey = (u) => `prefs:${u.id}`;
+async function userPrefs(u) {
+  try { const v = await getSetting(prefsKey(u)); const p = v ? JSON.parse(v) : {}; return { collapsed: p.collapsed || {}, hidden: Array.isArray(p.hidden) ? p.hidden : [] }; } catch { return { collapsed: {}, hidden: [] }; }
+}
+app.get('/api/me/prefs', wrap(async (req, res) => res.json(await userPrefs(req.user))));
+app.put('/api/me/prefs', wrap(async (req, res) => {
+  const b = req.body || {};
+  const collapsed = Object.fromEntries(Object.entries(b.collapsed && typeof b.collapsed === 'object' ? b.collapsed : {})
+    .filter(([k, v]) => typeof k === 'string' && k.length < 300 && v === true));
+  const hidden = [...new Set((Array.isArray(b.hidden) ? b.hidden : []).filter((x) => typeof x === 'string' && x.length < 300))];
+  const json = JSON.stringify({ collapsed, hidden });
+  if (json.length > PREFS_MAX) throw err(400, 'Too many saved sidebar settings.');
+  await setSetting(prefsKey(req.user), json);
+  res.json({ collapsed, hidden });
+}));
+
 app.post('/api/me/password', wrap(async (req, res) => {
   await Auth.changePassword(req.user, req.body || {});
   audit({ event: 'user.password_changed', user: req.user });
@@ -401,7 +420,8 @@ app.get('/api/clusters', wrap(async (req, res) => {
 app.get('/api/snapshot', wrap(async (req, res) => res.json(await snapshot(req.user, req.query.cluster, { force: req.query.refresh === '1' }))));
 
 app.get('/api/fleet', wrap(async (req, res) => {
-  const list = await clusters(req.user);
+  const hidden = new Set((await userPrefs(req.user)).hidden);
+  const list = (await clusters(req.user)).filter((c) => !hidden.has(c.id)); // hidden clusters are not fetched
   const active = list.filter((c) => c.status === 'ACTIVE');
   // The fleet view refreshes each cluster at most every 5 minutes (FLEET_REFRESH_SECONDS).
   const rows = await Promise.allSettled(active.map((c) => snapshot(req.user, c.id, { maxAge: FLEET_MAX_AGE })));

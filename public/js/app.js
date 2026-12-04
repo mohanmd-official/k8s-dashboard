@@ -34,6 +34,7 @@ async function boot() {
   $('#whoami').textContent = me.name || me.email || '';
   $('#whoami').title = me.email ? `${me.email} · ${me.role}` : '';
   $('#usersBtn').hidden = me.role !== 'admin';
+  try { const p = await api.prefs(); S.prefs = { collapsed: p.collapsed || {}, hidden: p.hidden || [] }; } catch { /* default layout */ }
   S.clusters = await api.clusters();
   api.accounts.list().then((a) => { S.accounts = a; $('#acctCount').textContent = a.length; }).catch(() => {});
   renderTree();
@@ -44,24 +45,98 @@ async function boot() {
   document.addEventListener('visibilitychange', () => { if (!document.hidden && $('#autoRefresh').checked && S.current && !PAGES.slice(1).includes(S.current)) refresh(false); });
 }
 
+// Sidebar: AWS account ▸ Public / Private ▸ clusters. Accounts and groups collapse; clusters can be
+// hidden (also skipped by the fleet overview). Layout is saved per user on the server.
+const ICON = {
+  chev: '<svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  hide: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8s2.2-4 6-4 6 4 6 4-2.2 4-6 4-6-4-6-4z M2.5 13.5l11-11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+  show: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8s2.2-4 6-4 6 4 6 4-2.2 4-6 4-6-4-6-4z" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="1.8" fill="currentColor"/></svg>',
+  lock: '<svg class="lock" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5.2a2.5 2.5 0 015 0V7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+  globe: '<svg class="lock" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 8h11M8 2.5c1.8 1.6 1.8 9.4 0 11M8 2.5c-1.8 1.6-1.8 9.4 0 11" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>',
+};
+S.prefs = { collapsed: {}, hidden: [] };
+S.showHidden = new Set(); // accounts whose hidden clusters are shown right now (not saved)
+const isHidden = (id) => S.prefs.hidden.includes(id);
+const isCollapsed = (k) => !!S.prefs.collapsed[k];
+let prefsTimer;
+function savePrefs() {
+  clearTimeout(prefsTimer);
+  prefsTimer = setTimeout(() => api.savePrefs(S.prefs).catch((e) => toast(`Sidebar layout not saved: ${e.message}`)), 400);
+}
+const isPrivate = (c) => c.publicAccess === false;
+
+function clusterRow(c) {
+  const hid = isHidden(c.id);
+  const real = !['ERROR', 'EMPTY'].includes(c.status);
+  return `<div class="cl-row ${hid ? 'is-hidden' : ''}">
+    <button class="cl ${S.current === c.id ? 'active' : ''}" data-id="${esc(c.id)}" role="treeitem" type="button" title="${esc(c.error || c.id)}">
+      <span class="dot ${c.status === 'ACTIVE' ? '' : c.status === 'UPDATING' || c.status === 'CREATING' ? 'warn' : c.status === 'EMPTY' ? 'off' : 'err'}"></span>
+      <span class="nm">${esc(c.name)}</span>
+      <span class="meta">${c.status === 'ERROR' ? 'check the account' : c.status === 'EMPTY' ? esc(c.region) : `${esc(c.region)} · v${esc(c.version || '?')}${c.route === 'ssm' ? ' · SSM' : ''}`}</span>
+    </button>
+    ${real ? `<button class="cl-act" type="button" ${hid ? `data-unhide="${esc(c.id)}" title="Show in sidebar and fleet"` : `data-hide="${esc(c.id)}" title="Hide this cluster"`} aria-label="${hid ? 'Unhide' : 'Hide'} ${esc(c.name)}">${hid ? ICON.show : ICON.hide}</button>` : ''}
+  </div>`;
+}
+
 function renderTree() {
-  const by = {};
-  for (const c of S.clusters) (by[c.account] ||= []).push(c);
-  $('#fleetCount').textContent = S.clusters.filter((c) => c.endpoint !== undefined || c.status === 'ACTIVE').length;
-  $('#tree').innerHTML = Object.entries(by).map(([acct, list]) => `
-    <div class="acct" role="group">
-      <div class="acct-h"><span>${esc(acct)}</span><span>${esc(list[0].accountId || '')}</span></div>
-      ${list.map((c) => `
-        <button class="cl ${S.current === c.id ? 'active' : ''}" data-id="${esc(c.id)}" role="treeitem" type="button" title="${esc(c.error || c.id)}">
-          <span class="dot ${c.status === 'ACTIVE' ? '' : c.status === 'UPDATING' || c.status === 'CREATING' ? 'warn' : c.status === 'EMPTY' ? 'off' : 'err'}"></span>
-          <span class="nm">${esc(c.name)}</span>
-          <span class="meta">${c.status === 'ERROR' ? 'check the account' : c.status === 'EMPTY' ? esc(c.region) : `${esc(c.region)} · v${esc(c.version || '?')}${c.route === 'ssm' ? ' · private (SSM)' : ''}`}</span>
-        </button>`).join('')}
-    </div>`).join('');
+  const by = new Map();
+  for (const c of S.clusters) { const k = c.accountKey || c.account; if (!by.has(k)) by.set(k, []); by.get(k).push(c); }
+  const visible = S.clusters.filter((c) => c.status === 'ACTIVE' && !isHidden(c.id));
+  $('#fleetCount').textContent = visible.length;
+  $('#tree').innerHTML = [...by.entries()].map(([key, list]) => {
+    const aKey = `a:${key}`;
+    const open = !isCollapsed(aKey);
+    const real = list.filter((c) => !['ERROR', 'EMPTY'].includes(c.status));
+    const special = list.filter((c) => ['ERROR', 'EMPTY'].includes(c.status));
+    const hiddenN = real.filter((c) => isHidden(c.id)).length;
+    const showH = S.showHidden.has(key);
+    const shown = real.filter((c) => showH || !isHidden(c.id) || S.current === c.id);
+    const groups = [['public', 'Public', ICON.globe, shown.filter((c) => !isPrivate(c))], ['private', 'Private', ICON.lock, shown.filter(isPrivate)]].filter((g) => g[3].length);
+    return `<div class="acct" role="group">
+      <button class="acct-h" type="button" data-toggle="${esc(aKey)}" aria-expanded="${open}" title="${open ? 'Collapse' : 'Expand'} ${esc(list[0].account)}">
+        ${ICON.chev}<span class="an">${esc(list[0].account)}</span><span class="aid">${esc(list[0].accountId || '')}</span><span class="cnt">${real.length - hiddenN}</span>
+      </button>
+      <div class="acct-body" ${open ? '' : 'hidden'}>
+        ${special.map(clusterRow).join('')}
+        ${groups.map(([g, label, icon, items]) => {
+          const gKey = `g:${key}:${g}`; const gOpen = !isCollapsed(gKey);
+          return `<div class="grp">
+            <button class="grp-h" type="button" data-toggle="${esc(gKey)}" aria-expanded="${gOpen}">${ICON.chev}${icon}<span>${label}</span><span class="cnt">${items.length}</span></button>
+            <div class="grp-body" ${gOpen ? '' : 'hidden'}>${items.map(clusterRow).join('')}</div>
+          </div>`;
+        }).join('')}
+        ${hiddenN ? `<button class="show-hidden" type="button" data-showhidden="${esc(key)}">${showH ? 'Hide' : 'Show'} ${hiddenN} hidden cluster${hiddenN > 1 ? 's' : ''}</button>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+  const anyOpen = [...by.keys()].some((k) => !isCollapsed(`a:${k}`));
+  const ca = $('#treeCollapseAll');
+  if (ca) { ca.hidden = !by.size; ca.textContent = anyOpen ? 'Collapse all' : 'Expand all'; ca.dataset.mode = anyOpen ? 'collapse' : 'expand'; }
   $('#fleetBtn').classList.toggle('active', S.current === 'fleet');
   $('#accountsBtn').classList.toggle('active', S.current === 'accounts');
   $('#activityBtn').classList.toggle('active', S.current === 'activity');
   $('#usersBtn').classList.toggle('active', S.current === 'users');
+}
+
+/** Sidebar buttons: collapse/expand, hide/unhide, show hidden. Returns true when handled. */
+function handleTreeClick(t) {
+  const d = t.dataset;
+  if (d.toggle) { if (isCollapsed(d.toggle)) delete S.prefs.collapsed[d.toggle]; else S.prefs.collapsed[d.toggle] = true; savePrefs(); renderTree(); return true; }
+  if (d.hide) {
+    S.prefs.hidden = [...new Set([...S.prefs.hidden, d.hide])]; savePrefs(); renderTree();
+    const c = S.clusters.find((x) => x.id === d.hide);
+    toast(`Hid ${c?.name || 'cluster'}. "Show hidden" under the account brings it back.`);
+    if (S.current === 'fleet') refresh(false);
+    return true;
+  }
+  if (d.unhide) { S.prefs.hidden = S.prefs.hidden.filter((x) => x !== d.unhide); savePrefs(); renderTree(); if (S.current === 'fleet') refresh(false); return true; }
+  if (d.showhidden) { if (S.showHidden.has(d.showhidden)) S.showHidden.delete(d.showhidden); else S.showHidden.add(d.showhidden); renderTree(); return true; }
+  if (t.id === 'treeCollapseAll') {
+    const keys = [...new Set(S.clusters.map((c) => c.accountKey || c.account))].map((k) => `a:${k}`);
+    if (t.dataset.mode === 'collapse') keys.forEach((k) => { S.prefs.collapsed[k] = true; }); else keys.forEach((k) => delete S.prefs.collapsed[k]);
+    savePrefs(); renderTree(); return true;
+  }
+  return false;
 }
 
 async function select(id) {
@@ -1238,6 +1313,7 @@ document.addEventListener('click', (e) => {
   if (t.classList.contains('dtab')) return activate(sessions.find((s) => s.id === Number(t.dataset.sid)));
   if (t.id === 'dockMin') { $('#dock').hidden = true; return; }
   if (handleManageClick(t, e)) return;
+  if (handleTreeClick(t)) return;
   if (t.dataset.id) return select(t.dataset.id);
   if (t.id === 'fleetBtn') return select('fleet');
   if (t.id === 'refreshBtn') return refresh(true);

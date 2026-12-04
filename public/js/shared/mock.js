@@ -11,8 +11,8 @@ const ago = (days) => new Date(Date.now() - days * 86400_000).toISOString();
 
 export const DEMO_CLUSTERS = [
   { id: 'cd-shared/ap-south-1/cd-internal-shared-eks', account: 'cd-shared', accountId: '111111111111', region: 'ap-south-1', name: 'cd-internal-shared-eks', version: '1.31', status: 'ACTIVE', scale: 1.0 },
-  { id: 'cd-shared/ap-south-1/demo-cluster', account: 'cd-shared', accountId: '111111111111', region: 'ap-south-1', name: 'demo-cluster', version: '1.32', status: 'ACTIVE', scale: 0.4 },
-  { id: 'client-prod/us-east-1/prod-eks-01', account: 'client-prod', accountId: '222222222222', region: 'us-east-1', name: 'prod-eks-01', version: '1.30', status: 'ACTIVE', scale: 1.6 },
+  { id: 'cd-shared/ap-south-1/demo-cluster', account: 'cd-shared', accountId: '111111111111', region: 'ap-south-1', name: 'demo-cluster', version: '1.32', status: 'ACTIVE', scale: 0.4, publicAccess: false, route: 'ssm' },
+  { id: 'client-prod/us-east-1/prod-eks-01', account: 'client-prod', accountId: '222222222222', region: 'us-east-1', name: 'prod-eks-01', version: '1.30', status: 'ACTIVE', scale: 1.6, publicAccess: false, route: 'ssm' },
   { id: 'client-dev/us-west-2/dev-eks', account: 'client-dev', accountId: '333333333333', region: 'us-west-2', name: 'dev-eks', version: '1.31', status: 'ACTIVE', scale: 0.6 },
 ];
 
